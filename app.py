@@ -61,8 +61,9 @@ DEFAULT_TIMEFRAME = "1D"
 REPLAY_LOOKBACK_BARS = 60
 
 # Floating Top-Down Strategy Report Modal (injected once into the WebView DOM)
+# Leading semicolon prevents ASI concatenation bugs when appended to other scripts.
 _STRATEGY_MODAL_JS = r"""
-(function() {
+;(function() {
     if (window.__nseStrategyModal) return;
 
     const backdrop = document.createElement('div');
@@ -188,6 +189,7 @@ class NSEChartApp:
         self.symbol: str = DEFAULT_TICKER
         self.timeframe: str = DEFAULT_TIMEFRAME
         self.mtf_timeframe: str = MTF_PAIR[DEFAULT_TIMEFRAME]
+        self._suppress_mtf_cb: bool = False
         self.osc_mode: str = "RSI"
 
         self.show_ema: bool = True
@@ -231,7 +233,7 @@ class NSEChartApp:
         opt_json = json.dumps(option)
         widget.run_script(
             f"""
-            (function() {{
+            ;(function() {{
                 const w = {widget.id};
                 if (!w || !w.intervalElements) return;
                 const target = {opt_json};
@@ -378,7 +380,7 @@ class NSEChartApp:
         self._style_chart(self.mtf_chart, show_volume=True)
         # Explicitly create spinner on MTF chart so spinner calls never throw undefined errors!
         self.mtf_chart.run_script(f"Lib.Handler.makeSpinner({self.mtf_chart.id});")
-        self.mtf_chart.topbar.textbox("mtf_label", initial_text="MTF", align="left")
+        self.mtf_chart.topbar.textbox("mtf_label", initial_text="Higher TF Context", align="left")
         self.mtf_chart.topbar.switcher(
             "mtf_tf",
             tuple(TIMEFRAMES.keys()),
@@ -600,6 +602,9 @@ class NSEChartApp:
                 if mtf_markers:
                     self.mtf_chart.marker_list(mtf_markers)
 
+            self.mtf_chart.topbar["mtf_label"].set(
+                f"MTF: {self.symbol} ({self.mtf_timeframe})"
+            )
             self.mtf_chart.watermark(
                 f"{self.symbol} • {self.mtf_timeframe}",
                 font_size=24,
@@ -628,12 +633,38 @@ class NSEChartApp:
     # ------------------------------------------------------------------
     # Overlays & oscillator rendering
     # ------------------------------------------------------------------
+    @staticmethod
+    def _safe_delete_series(chart: Chart, series_obj: Any) -> None:
+        """
+        Safely remove a Line or Histogram series and its legend row.
+
+        Works around a bug in lightweight-charts 2.1 where `Line.delete()` and
+        `Histogram.delete()` call `legend.div.removeChild(row)` even though `row`
+        is mounted under `legend.seriesContainer`, throwing a DOM NotFoundError
+        that crashes the PyWebView event loop on every ticker/timeframe switch!
+        """
+        if series_obj in chart._lines:
+            chart._lines.remove(series_obj)
+        chart.run_script(
+            f"""
+            ;(function() {{
+                try {{
+                    if (typeof {series_obj.id} === 'undefined' || !{series_obj.id}) return;
+                    const item = {chart.id}.legend._lines.find((l) => l.series === {series_obj.id}.series);
+                    {chart.id}.legend._lines = {chart.id}.legend._lines.filter((l) => l !== item);
+                    if (item && item.row && item.row.parentNode) {{
+                        item.row.parentNode.removeChild(item.row);
+                    }}
+                    {chart.id}.chart.removeSeries({series_obj.id}.series);
+                    delete {series_obj.id};
+                }} catch (e) {{}}
+            }})();
+            """
+        )
+
     def _clear_overlays(self) -> None:
-        for line in self._overlay_lines.values():
-            try:
-                line.delete()
-            except Exception:
-                pass
+        for line in list(self._overlay_lines.values()):
+            self._safe_delete_series(self.chart, line)
         self._overlay_lines.clear()
 
     def _render_overlays(self, df: pd.DataFrame) -> None:
@@ -681,11 +712,8 @@ class NSEChartApp:
                     self._overlay_lines[name] = line
 
     def _clear_oscillator(self) -> None:
-        for item in self._osc_series:
-            try:
-                item.delete()
-            except Exception:
-                pass
+        for item in list(self._osc_series):
+            self._safe_delete_series(self.osc_chart, item)
         self._osc_series.clear()
 
     def _render_oscillator(self, df: pd.DataFrame) -> None:
@@ -909,9 +937,10 @@ class NSEChartApp:
 
         target_mtf = MTF_PAIR.get(tf, "1W")
         if target_mtf != self.mtf_timeframe:
+            self.mtf_timeframe = target_mtf
+            self._suppress_mtf_cb = True
             self._click_switcher_option(self.mtf_chart.topbar["mtf_tf"], target_mtf)
-        else:
-            self._load_mtf_chart(force_refresh=False)
+        self._load_mtf_chart(force_refresh=False)
 
     def _on_timeframe_hotkey(self, key: str) -> None:
         mapping = {"1": "1W", "2": "1D", "3": "4H", "4": "2H", "5": "1H"}
@@ -920,6 +949,9 @@ class NSEChartApp:
             self._click_switcher_option(self.chart.topbar["timeframe"], tf)
 
     def _on_mtf_timeframe_change(self, chart: Chart) -> None:
+        if self._suppress_mtf_cb:
+            self._suppress_mtf_cb = False
+            return
         self.mtf_timeframe = chart.topbar["mtf_tf"].value
         self._load_mtf_chart(force_refresh=False)
 

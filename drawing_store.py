@@ -519,7 +519,8 @@ class DrawingStore:
         chart.win.handlers[f"save_drawings{toolbox.id}"] = _handle_save
 
         # Install TradingView-style editor + live labels + drag/undo persistence
-        chart.run_script(f"({_TV_DRAWING_ENHANCER_JS})({chart.id});", run_last=True)
+        # Leading semicolon prevents ASI concatenation bug after lightweight-charts' syncCharts(...)
+        chart.run_script(f";({_TV_DRAWING_ENHANCER_JS})({chart.id});", run_last=True)
 
     def apply_to_chart(
         self,
