@@ -195,19 +195,24 @@ class NSEChartApp:
         self.show_ema: bool = True
         self.show_bb: bool = False
         self.auto_strategy_lines: bool = True
+        self.chart_mode: str = "candles"  # "candles" or "line" (close-line internal structure view)
 
         # Replay state
         self.replay_active: bool = False
         self.replay_index: int = 0
         self.full_df: pd.DataFrame = pd.DataFrame()
         self.enriched_df: pd.DataFrame = pd.DataFrame()
+        self.mtf_df: pd.DataFrame = pd.DataFrame()
         self.last_source: str = "cache"
         self._current_strategy_drawings: List[Dict[str, Any]] = []
+        self._current_mtf_strategy_drawings: List[Dict[str, Any]] = []
         self._current_strategy_state: str = ""
 
-        # Active indicator series references
+        # Active indicator & line-chart series references
         self._overlay_lines: Dict[str, object] = {}
         self._osc_series: List[object] = []
+        self._close_line_main: Optional[object] = None
+        self._close_line_mtf: Optional[object] = None
 
         # Track known tickers (expands dynamically when user searches a custom NSE ticker)
         self.tickers: List[str] = list(NSE_WATCHLIST)
@@ -282,7 +287,7 @@ class NSEChartApp:
         )
         self._style_chart(self.chart, show_volume=True)
 
-        # Main Topbar controls
+        # Main Topbar controls (compact TradingView-style layout)
         self.chart.topbar.menu(
             "symbol",
             tuple(self.tickers),
@@ -299,8 +304,16 @@ class NSEChartApp:
             func=self._on_timeframe_change,
         )
         self.chart.topbar.button(
+            "chart_type_btn",
+            "Line",
+            separator=True,
+            align="left",
+            toggle=False,
+            func=self._on_toggle_chart_type,
+        )
+        self.chart.topbar.button(
             "auto_lines_btn",
-            "Auto Lines: ON",
+            "Auto: ON",
             separator=True,
             align="left",
             toggle=False,
@@ -315,8 +328,16 @@ class NSEChartApp:
             func=self._on_open_strategy_panel,
         )
         self.chart.topbar.button(
+            "hide_btn",
+            "Hide",
+            separator=True,
+            align="left",
+            toggle=False,
+            func=self._on_toggle_hide_drawings,
+        )
+        self.chart.topbar.button(
             "ema_btn",
-            "EMA: ON",
+            "EMA",
             separator=True,
             align="left",
             toggle=False,
@@ -324,7 +345,7 @@ class NSEChartApp:
         )
         self.chart.topbar.button(
             "bb_btn",
-            "BB: OFF",
+            "BB",
             separator=False,
             align="left",
             toggle=False,
@@ -340,23 +361,31 @@ class NSEChartApp:
         )
         self.chart.topbar.button(
             "step_btn",
-            "Step >",
+            ">",
             separator=False,
             align="left",
             toggle=False,
             func=self._on_replay_step,
         )
         self.chart.topbar.button(
+            "reset_btn",
+            "Reset",
+            separator=True,
+            align="left",
+            toggle=False,
+            func=self._on_reset_chart,
+        )
+        self.chart.topbar.button(
             "refresh_btn",
             "Refresh",
-            separator=True,
+            separator=False,
             align="left",
             toggle=False,
             func=self._on_refresh,
         )
         self.chart.topbar.button(
             "clear_btn",
-            "Clear Drawings",
+            "Clear",
             separator=False,
             align="left",
             toggle=False,
@@ -393,8 +422,8 @@ class NSEChartApp:
         self.table = self.chart.create_table(
             width=0.28,
             height=0.48,
-            headings=("Ticker", "KES", "1D%", "RSI", "Trend"),
-            widths=(0.21, 0.21, 0.20, 0.17, 0.21),
+            headings=("Ticker", "KES", "1D%", "RSI", "Signal"),
+            widths=(0.20, 0.20, 0.19, 0.14, 0.27),
             alignments=("left", "right", "right", "right", "center"),
             position="right",
             background_color=PANEL_BG,
@@ -403,9 +432,9 @@ class NSEChartApp:
             func=self._on_table_row_click,
         )
         self.table.header(1)
-        self.table.header[0] = "NSE Screener (Click ticker to load)"
+        self.table.header[0] = "NSE Screener (BUY/SELL if |score| > 5.0)"
         self.table.footer(2, func=self._on_table_footer_click)
-        self.table.footer[0] = "Scan Core NSE"
+        self.table.footer[0] = "Scan 5-TF Signals"
         self.table.footer[1] = "Export CSV"
 
         # 4. Synchronized Oscillator Sub-Pane (left-bottom, 72% x 27%)
@@ -449,6 +478,9 @@ class NSEChartApp:
         self.chart.hotkey("alt", "r", lambda _key: self._on_refresh(self.chart))
         self.chart.hotkey("alt", "n", lambda _key: self._on_replay_step(self.chart))
         self.chart.hotkey("alt", "s", lambda _key: self._on_open_strategy_panel(self.chart))
+        self.chart.hotkey("alt", "0", lambda _key: self._on_reset_chart(self.chart))
+        self.chart.hotkey("alt", "h", lambda _key: self._on_toggle_hide_drawings(self.chart))
+        self.chart.hotkey("alt", "l", lambda _key: self._on_toggle_chart_type(self.chart))
 
     @staticmethod
     def _style_chart(target: Chart, show_volume: bool = True) -> None:
@@ -542,7 +574,7 @@ class NSEChartApp:
         if self.auto_strategy_lines:
             strat_drawings, strat_markers = generate_strategy_overlay(df, self.timeframe, tf_analysis)
             self._current_strategy_drawings = strat_drawings
-            if strat_markers:
+            if strat_markers and not self.drawings.hidden:
                 self.chart.marker_list(strat_markers)
         else:
             self._current_strategy_drawings = []
@@ -562,6 +594,9 @@ class NSEChartApp:
             font_size=11,
             color_based_on_candle=True,
         )
+
+        # Render Candles vs Line chart mode (internal movement view)
+        self._apply_chart_mode(self.chart, df, is_main=True)
 
         # Render indicator overlays & synced oscillator sub-pane
         self._render_overlays(df)
@@ -584,9 +619,11 @@ class NSEChartApp:
                 n_bars=DEFAULT_FETCH_BARS,
                 force_refresh=force_refresh,
             )
+            self.mtf_df = df
             if df.empty:
                 self.mtf_chart.set(pd.DataFrame())
                 self.mtf_chart.clear_markers()
+                self._current_mtf_strategy_drawings = []
                 self.mtf_chart.watermark(
                     f"{self.symbol} {self.mtf_timeframe} (No data)", font_size=18
                 )
@@ -599,8 +636,13 @@ class NSEChartApp:
             mtf_extra = None
             if self.auto_strategy_lines:
                 mtf_extra, mtf_markers = generate_strategy_overlay(df, self.mtf_timeframe, mtf_analysis)
-                if mtf_markers:
+                self._current_mtf_strategy_drawings = mtf_extra
+                if mtf_markers and not self.drawings.hidden:
                     self.mtf_chart.marker_list(mtf_markers)
+            else:
+                self._current_mtf_strategy_drawings = []
+
+            self._apply_chart_mode(self.mtf_chart, df, is_main=False)
 
             self.mtf_chart.topbar["mtf_label"].set(
                 f"MTF: {self.symbol} ({self.mtf_timeframe})"
@@ -629,6 +671,35 @@ class NSEChartApp:
             logger.exception("Error loading MTF chart for %s (%s): %s", self.symbol, self.mtf_timeframe, exc)
         finally:
             self._set_spinner(self.mtf_chart, False)
+
+    def _apply_chart_mode(self, target: Chart, df: pd.DataFrame, is_main: bool) -> None:
+        """Toggle between Candlesticks and clean Close-Line chart for viewing internal movements."""
+        existing = self._close_line_main if is_main else self._close_line_mtf
+        if existing is not None:
+            self._safe_delete_series(target, existing)
+            if is_main:
+                self._close_line_main = None
+            else:
+                self._close_line_mtf = None
+
+        if self.chart_mode == "line" and df is not None and not df.empty:
+            # Hide candlestick bars while keeping volume visible & rendering crisp close line
+            target.run_script(f";{target.id}.series.applyOptions({{visible: false}});")
+            close_df = df[["time", "close"]].rename(columns={"close": "Close"}).dropna()
+            line = target.create_line(
+                name="Close",
+                color="#38bdf8",
+                width=2,
+                price_line=True,
+                price_label=True,
+            )
+            line.set(close_df)
+            if is_main:
+                self._close_line_main = line
+            else:
+                self._close_line_mtf = line
+        else:
+            target.run_script(f";{target.id}.series.applyOptions({{visible: true}});")
 
     # ------------------------------------------------------------------
     # Overlays & oscillator rendering
@@ -818,17 +889,32 @@ class NSEChartApp:
 
         cached = self.loader.list_cached_symbols("1D")
         ordered: List[str] = []
-        for s in CORE_TICKERS + cached:
+        for s in self.tickers + cached:
             if s not in ordered:
                 ordered.append(s)
 
-        scanned = {r.symbol: r for r in scan_cached_nse(self.loader, symbols=ordered, timeframe="1D")}
+        scanned = {
+            r.symbol: r
+            for r in scan_cached_nse(
+                self.loader, symbols=ordered, timeframe="1D", signal_threshold=5.0
+            )
+        }
 
-        for sym in ordered:
+        # Sort so active BUY/SELL signals (|score| > 5.0) appear first, then other cached tickers, then uncached
+        def _sort_key(sym: str):
+            r = scanned.get(sym)
+            if r is None:
+                return (2, 0.0, ordered.index(sym))
+            has_sig = 0 if r.signal != "--" else 1
+            return (has_sig, -abs(r.strategy_score), ordered.index(sym))
+
+        display_order = sorted(ordered, key=_sort_key)
+
+        for sym in display_order:
             row_data = scanned.get(sym)
             if row_data is None:
                 row = self.table.new_row(sym, "--", "--", "--", "CLICK")
-                row._style("color", "Trend", "#94a3b8")
+                row._style("color", "Signal", "#64748b")
                 continue
 
             chg_str = f"{row_data.chg_1d_pct:+.2f}%"
@@ -838,13 +924,12 @@ class NSEChartApp:
                 f"{row_data.close:.2f}",
                 chg_str,
                 rsi_str,
-                row_data.trend,
+                row_data.signal,
             )
 
             if sym == self.symbol:
                 row.background_color("Ticker", "rgba(41, 98, 255, 0.35)")
 
-            # Use CSS 'color' directly (lightweight-charts table.py's text_color uses invalid 'textColor')
             if row_data.chg_1d_pct > 0:
                 row._style("color", "1D%", UP_COLOR)
             elif row_data.chg_1d_pct < 0:
@@ -856,12 +941,14 @@ class NSEChartApp:
                 elif row_data.rsi_14 <= 30:
                     row._style("color", "RSI", UP_COLOR)
 
-            if row_data.trend == "BULL":
-                row._style("color", "Trend", UP_COLOR)
-            elif row_data.trend == "BEAR":
-                row._style("color", "Trend", DOWN_COLOR)
-            elif row_data.trend == "RECV":
-                row._style("color", "Trend", "#f59e0b")
+            if row_data.signal.startswith("BUY"):
+                row._style("color", "Signal", UP_COLOR)
+                row.background_color("Signal", "rgba(38, 166, 154, 0.18)")
+            elif row_data.signal.startswith("SELL"):
+                row._style("color", "Signal", DOWN_COLOR)
+                row.background_color("Signal", "rgba(239, 83, 80, 0.18)")
+            else:
+                row._style("color", "Signal", "#64748b")
 
     # ------------------------------------------------------------------
     # Status bar & alerts
@@ -964,10 +1051,58 @@ class NSEChartApp:
         )
         self._render_oscillator(active)
 
+    def _on_toggle_chart_type(self, chart: Chart) -> None:
+        self.chart_mode = "line" if self.chart_mode == "candles" else "candles"
+        chart.topbar["chart_type_btn"].set("Candles" if self.chart_mode == "line" else "Line")
+        active = (
+            self.enriched_df.iloc[: self.replay_index]
+            if self.replay_active and self.replay_index > 0
+            else self.enriched_df
+        )
+        self._apply_chart_mode(self.chart, active, is_main=True)
+        self._apply_chart_mode(self.mtf_chart, self.mtf_df, is_main=False)
+
+    def _on_toggle_hide_drawings(self, chart: Chart) -> None:
+        self.drawings.hidden = not self.drawings.hidden
+        chart.topbar["hide_btn"].set("Show" if self.drawings.hidden else "Hide")
+        if self.drawings.hidden:
+            self.chart.clear_markers()
+            self.mtf_chart.clear_markers()
+            self.drawings.apply_to_chart(self.chart, self.symbol)
+            self.drawings.apply_to_chart(self.mtf_chart, f"{self.symbol}__MTF")
+        else:
+            active = (
+                self.enriched_df.iloc[: self.replay_index]
+                if self.replay_active and self.replay_index > 0
+                else self.enriched_df
+            )
+            self._render_active_df(active)
+            self._load_mtf_chart(force_refresh=False)
+        self._update_status_text()
+
+    def _on_reset_chart(self, _chart: Chart) -> None:
+        """Reset zoom, time scale, and price auto-scale across all chart panes (TradingView Reset)."""
+        for target in (self.chart, self.mtf_chart, self.osc_chart):
+            target.run_script(
+                f"""
+                ;(function() {{
+                    try {{
+                        {target.id}.chart.priceScale('right').applyOptions({{ autoScale: true }});
+                        {target.id}.chart.timeScale().resetTimeScale();
+                        {target.id}.chart.timeScale().scrollToRealTime();
+                        if ({target.id}.__nseRenderLabels) {{
+                            setTimeout({target.id}.__nseRenderLabels, 80);
+                        }}
+                    }} catch (e) {{}}
+                }})();
+                """
+            )
+        self._update_status_text(custom=f"Chart view reset — NSEKE:{self.symbol} ({self.timeframe})")
+
     def _on_toggle_auto_lines(self, chart: Chart) -> None:
         self.auto_strategy_lines = not self.auto_strategy_lines
         chart.topbar["auto_lines_btn"].set(
-            f"Auto Lines: {'ON' if self.auto_strategy_lines else 'OFF'}"
+            f"Auto: {'ON' if self.auto_strategy_lines else 'OFF'}"
         )
         active = (
             self.enriched_df.iloc[: self.replay_index]
@@ -984,8 +1119,10 @@ class NSEChartApp:
             report, _ = run_top_down_analysis(self.loader, self.symbol)
             payload = json.dumps(report)
             self.chart.run_script(
-                f"if (window.__nseStrategyModal) window.__nseStrategyModal.show({payload});"
+                f";if (window.__nseStrategyModal) window.__nseStrategyModal.show({payload});"
             )
+            # Refresh screener too since 5-TF data for this symbol is now freshly cached!
+            self._populate_screener()
         except Exception as exc:
             logger.exception("Strategy analysis failed for %s: %s", self.symbol, exc)
             self._update_status_text(custom=f"Strategy error: {exc}")
@@ -996,7 +1133,7 @@ class NSEChartApp:
 
     def _on_toggle_ema(self, chart: Chart) -> None:
         self.show_ema = not self.show_ema
-        chart.topbar["ema_btn"].set(f"EMA: {'ON' if self.show_ema else 'OFF'}")
+        chart.topbar["ema_btn"].set("EMA" if self.show_ema else "EMA:OFF")
         active = (
             self.enriched_df.iloc[: self.replay_index]
             if self.replay_active and self.replay_index > 0
@@ -1006,7 +1143,7 @@ class NSEChartApp:
 
     def _on_toggle_bb(self, chart: Chart) -> None:
         self.show_bb = not self.show_bb
-        chart.topbar["bb_btn"].set(f"BB: {'ON' if self.show_bb else 'OFF'}")
+        chart.topbar["bb_btn"].set("BB:ON" if self.show_bb else "BB")
         active = (
             self.enriched_df.iloc[: self.replay_index]
             if self.replay_active and self.replay_index > 0
@@ -1063,12 +1200,14 @@ class NSEChartApp:
 
     def _on_table_footer_click(self, _table, box_id: int) -> None:
         if box_id == 0:
-            self._update_status_text(custom="Scanning core NSE stocks (~2500 bars)...")
+            scan_list = self.tickers[:15]
+            self._update_status_text(custom=f"Scanning 5-TF strategy signals for top {len(scan_list)} NSE stocks...")
             self._set_spinner(self.chart, True)
             try:
-                self.loader.refresh_watchlist(
-                    CORE_TICKERS, timeframe="1D", n_bars=DEFAULT_FETCH_BARS
-                )
+                for sym in scan_list:
+                    for tf in TIMEFRAMES:
+                        if self.loader.get_sync_info(sym, tf) is None:
+                            self.loader.get_ohlcv(sym, tf, n_bars=DEFAULT_FETCH_BARS, force_refresh=False)
                 self._populate_screener()
             finally:
                 self._set_spinner(self.chart, False)

@@ -430,6 +430,7 @@ class DrawingStore:
     def __init__(self, file_path: Path | str = DEFAULT_DRAWINGS_PATH) -> None:
         self.file_path = Path(file_path)
         self._data: Dict[str, List[Dict[str, Any]]] = {}
+        self.hidden: bool = False
         self.load_from_disk()
 
     # ------------------------------------------------------------------
@@ -491,6 +492,9 @@ class DrawingStore:
         toolbox.drawings = self._data
 
         def _handle_save(raw_json: str) -> None:
+            # Never overwrite persisted drawings when drawings are temporarily hidden
+            if self.hidden:
+                return
             tag = get_tag()
             if not tag:
                 return
@@ -530,13 +534,26 @@ class DrawingStore:
     ) -> int:
         """
         Clear chart drawings and load persisted manual drawings for `tag`,
-        plus optional auto-strategy overlay drawings.
+        plus optional auto-strategy overlay drawings (unless currently hidden).
         """
         toolbox = getattr(chart, "toolbox", None)
         if toolbox is None:
             return 0
 
         manual = self._data.get(tag, [])
+        if self.hidden:
+            chart.run_script(
+                f"""
+                if ({chart.id}.toolBox) {{
+                    {chart.id}.toolBox.clearDrawings();
+                    if ({chart.id}.__nseRenderLabels) {{
+                        setTimeout({chart.id}.__nseRenderLabels, 40);
+                    }}
+                }}
+                """
+            )
+            return len(manual)
+
         combined = list(manual) + list(extra_drawings or [])
         payload = json.dumps(combined)
         chart.run_script(

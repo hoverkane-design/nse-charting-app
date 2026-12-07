@@ -448,6 +448,42 @@ def run_top_down_analysis(loader: NSEDataLoader, symbol: str) -> Tuple[Dict[str,
     return interpreter.build_report(symbol), analyses
 
 
+def score_cached_top_down(
+    loader: NSEDataLoader,
+    symbol: str,
+    threshold: float = 5.0,
+) -> Tuple[float, str, int]:
+    """
+    Fast SQLite-only Top-Down strategy scorer for the NSE Screener.
+
+    Evaluates all cached timeframes (1W, 1D, 4H, 2H, 1H) without touching the network.
+    Returns `(score, signal, cached_tf_count)` where `signal` is strictly:
+      - `BUY +X.X`  ONLY when `score > threshold` (strictly > 5.0)
+      - `SELL -X.X` ONLY when `score < -threshold` (strictly < -5.0)
+      - `--`        otherwise
+    """
+    analyses: Dict[str, TimeframeStructure] = {}
+    cached_tfs = 0
+    for tf_label in TIMEFRAME_ORDER:
+        tf_code = TF_LABEL_TO_CODE[tf_label]
+        df = loader.load_cached(symbol, tf_code)
+        if not df.empty:
+            cached_tfs += 1
+        analyses[tf_label] = analyze_timeframe_df(df, tf_code)
+
+    if cached_tfs == 0:
+        return 0.0, "--", 0
+
+    interpreter = StructureInterpreter(analyses)
+    _, _, _, score = interpreter.overall_bias()
+
+    if score > threshold:
+        return score, f"BUY {score:+.1f}", cached_tfs
+    if score < -threshold:
+        return score, f"SELL {score:+.1f}", cached_tfs
+    return score, "--", cached_tfs
+
+
 # ----------------------------------------------------------------------
 # Auto-Drawing Generator (Structure Legs, Key BOS/Invalidation Levels, Pullback TL)
 # ----------------------------------------------------------------------

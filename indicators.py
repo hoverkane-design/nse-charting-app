@@ -112,14 +112,20 @@ class ScreenerRow:
     rsi_14: Optional[float]
     vol_ratio: Optional[float]
     trend: str
+    strategy_score: float = 0.0
+    signal: str = "--"
+    cached_tfs: int = 0
 
 
 def scan_cached_nse(
     loader: NSEDataLoader,
     symbols: Optional[List[str]] = None,
     timeframe: str = "1D",
+    signal_threshold: float = 5.0,
 ) -> List[ScreenerRow]:
-    """Compute screener snapshot across cached NSE tickers in SQLite."""
+    """Compute screener snapshot + strict >5.0 Top-Down Buy/Sell signal across cached NSE tickers."""
+    from strategy import score_cached_top_down
+
     target_symbols = symbols if symbols is not None else loader.list_cached_symbols(timeframe)
     rows: List[ScreenerRow] = []
 
@@ -155,6 +161,10 @@ def scan_cached_nse(
         else:
             trend = "N/A"
 
+        strat_score, strat_signal, cached_tfs = score_cached_top_down(
+            loader, sym, threshold=signal_threshold
+        )
+
         rows.append(
             ScreenerRow(
                 symbol=sym,
@@ -163,6 +173,9 @@ def scan_cached_nse(
                 rsi_14=rsi_val,
                 vol_ratio=vol_ratio,
                 trend=trend,
+                strategy_score=strat_score,
+                signal=strat_signal,
+                cached_tfs=cached_tfs,
             )
         )
 

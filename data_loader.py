@@ -57,39 +57,84 @@ CORE_TICKERS: List[str] = [
 # Users can type/select the familiar NSE code (e.g. HFCK) and we map it transparently.
 SYMBOL_ALIASES: Dict[str, str] = {
     "HFCK": "HFCB",  # HF Group Plc is listed as NSEKE:HFCB on TradingView
+    "WTKL": "WTK",   # Williamson Tea Kenya is listed as NSEKE:WTK on TradingView
 }
 
+# Complete Nairobi Securities Exchange (NSEKE) ticker universe (67 counters)
+# Core 5 first, followed by major liquid blue chips, then the rest alphabetically.
 NSE_WATCHLIST: List[str] = [
-    "SCOM",   # Safaricom
+    # Core 5
+    "SCOM",   # Safaricom Plc
     "CARB",   # Carbacid Investments
-    "IMH",    # I&M Group
-    "HFCK",   # HF Group
-    "BRIT",   # Britam Holdings
-    "EQTY",   # Equity Group
+    "IMH",    # I&M Holdings Plc
+    "HFCK",   # HF Group Plc (TradingView: HFCB)
+    "BRIT",   # Britam Holdings Ltd
+    # Major liquid banking, telecom, energy, insurance & consumer counters
+    "EQTY",   # Equity Group Holdings Ltd
     "KCB",    # KCB Group
-    "COOP",   # Co-operative Bank
-    "ABSA",   # Absa Bank Kenya
-    "SCBK",   # Standard Chartered Kenya
-    "NCBA",   # NCBA Group
-    "DTK",    # Diamond Trust Bank
-    "SBIC",   # Stanbic Holdings
-    "EABL",   # East African Breweries
+    "COOP",   # Co-operative Bank of Kenya
+    "ABSA",   # Absa Bank Kenya Plc
+    "SCBK",   # Standard Chartered Bank Kenya
+    "NCBA",   # NCBA Group Plc
+    "DTK",    # Diamond Trust Bank Kenya
+    "SBIC",   # Stanbic Holdings Ltd
+    "BKG",    # BK Group Plc
+    "FMLY",   # Family Bank Ltd
+    "EABL",   # East African Breweries Ltd
     "BAT",    # British American Tobacco Kenya
-    "KEGN",   # KenGen
-    "KPLC",   # Kenya Power
-    "KNRE",   # Kenya Re
-    "JUB",    # Jubilee Holdings
-    "CIC",    # CIC Insurance Group
-    "LBTY",   # Liberty Kenya Holdings
+    "KEGN",   # KenGen Plc
+    "KPLC",   # Kenya Power & Lighting Company
+    "KPC",    # Kenya Pipeline Company
+    "KNRE",   # Kenya Re-Insurance Corporation
+    "JUB",    # Jubilee Holdings Ltd
+    "CIC",    # CIC Insurance Group Ltd
+    "LBTY",   # Liberty Kenya Holdings Ltd
+    "SLAM",   # Sanlam Allianz Holdings
     "BAMB",   # Bamburi Cement
-    "CTUM",   # Centum Investment
+    "CTUM",   # Centum Investment Company
     "TOTL",   # TotalEnergies Marketing Kenya
     "NMG",    # Nation Media Group
-    "NSE",    # Nairobi Securities Exchange
+    "NSE",    # Nairobi Securities Exchange Ltd
     "KQ",     # Kenya Airways
-    "SASN",   # Sasini
-    "KUKZ",   # Kakuzi
-    "WTKL",   # Williamson Tea Kenya
+    # Full remaining NSE counters (alphabetical)
+    "ALP",    # ALP Real Estate Investment Trust
+    "AMAC",   # Africa Mega Agricorp
+    "BOC",    # BOC Kenya Ltd
+    "CABL",   # East African Cables
+    "CGEN",   # Car & General Kenya Ltd
+    "CRWN",   # Crown Paints Kenya Ltd
+    "EGAD",   # Eaagads Ltd
+    "EVRD",   # Eveready East Africa Ltd
+    "FTGH",   # Flame Tree Group Holdings
+    "GLD",    # Absa NewGold ETF
+    "HAFR",   # Home Afrika Ltd
+    "HBE",    # Homeboyz Entertainment
+    "KAPC",   # Kapchorua Tea Company Ltd
+    "KPLC-P4",# Kenya Power 4% Preference Shares
+    "KPLC-P7",# Kenya Power 7% Preference Shares
+    "KUKZ",   # Kakuzi Ltd
+    "KURV",   # Kurwitu Ventures Ltd
+    "LAPR",   # Laptrust Imara Income-REIT
+    "LIMT",   # Limuru Tea Company Ltd
+    "LKL",    # Longhorn Publishers Ltd
+    "NBV",    # Nairobi Business Ventures Ltd
+    "OCH",    # Olympia Capital Holdings Ltd
+    "ORCH",   # Kenya Orchards Ltd
+    "PORT",   # East African Portland Cement
+    "SASN",   # Sasini Tea & Coffee Ltd
+    "SCAN",   # WPP Scangroup Ltd
+    "SGL",    # Standard Group Ltd
+    "SKL",    # Shri Krishana Overseas Ltd
+    "SMER",   # Sameer Africa Plc
+    "SMWF",   # Satrix MSCI World Feeder ETF
+    "TCL",    # TransCentury Plc
+    "TPSE",   # TPS Eastern Africa (Serena)
+    "TRFC",   # TRIFIC Green USD I-REIT
+    "UCHM",   # Uchumi Supermarket Ltd
+    "UMME",   # Umeme Ltd
+    "UNGA",   # Unga Group Ltd
+    "WTK",    # Williamson Tea Kenya Ltd
+    "XPRS",   # Express Kenya Ltd
 ]
 
 
