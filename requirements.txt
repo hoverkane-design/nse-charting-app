@@ -1,0 +1,7 @@
+lightweight-charts>=2.1
+pandas>=2.2
+python-dotenv>=1.0
+# Note: rongardF/tvdatafeed and StreamAlpha/tvdatafeed return 404 on GitHub.
+# tvdatafeed-enhanced is the maintained PyPI package with the identical tvDatafeed API.
+tvdatafeed-enhanced>=2.2.1
+websocket-client>=1.8.0
