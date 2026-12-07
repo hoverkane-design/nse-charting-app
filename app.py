@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -184,11 +185,11 @@ _STRATEGY_MODAL_JS = r"""
 class NSEChartApp:
     """Orchestrates the multi-timeframe desktop charting window, data cache, strategy & drawings."""
 
-    def __init__(self) -> None:
+    def __init__(self, initial_symbol: str = DEFAULT_TICKER) -> None:
         self.loader = NSEDataLoader()
         self.drawings = DrawingStore()
 
-        self.symbol: str = DEFAULT_TICKER
+        self.symbol: str = (initial_symbol or DEFAULT_TICKER).strip().upper()
         self.timeframe: str = DEFAULT_TIMEFRAME
         self.mtf_timeframe: str = MTF_PAIR[DEFAULT_TIMEFRAME]
         self._suppress_mtf_cb: bool = False
@@ -1305,7 +1306,14 @@ class NSEChartApp:
 
 
 def main() -> None:
-    app = NSEChartApp()
+    initial_ticker = DEFAULT_TICKER
+    if len(sys.argv) >= 2:
+        arg = sys.argv[1].strip()
+        if arg in ("--ticker", "-t") and len(sys.argv) >= 3:
+            initial_ticker = sys.argv[2].strip().upper()
+        elif not arg.startswith("-"):
+            initial_ticker = arg.upper()
+    app = NSEChartApp(initial_symbol=initial_ticker)
     app.run()
 
 
