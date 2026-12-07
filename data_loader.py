@@ -111,7 +111,6 @@ NSE_WATCHLIST: List[str] = [
     "LKL",    # Longhorn Publishers Ltd
     "NBV",    # Nairobi Business Ventures Ltd
     "OCH",    # Olympia Capital Holdings Ltd
-    "ORCH",   # Kenya Orchards Ltd
     "PORT",   # East African Portland Cement
     "SASN",   # Sasini Tea & Coffee Ltd
     "SCAN",   # WPP Scangroup Ltd
@@ -285,8 +284,8 @@ class NSEDataLoader:
         symbol: str,
         timeframe: str,
         n_bars: int = DEFAULT_FETCH_BARS,
-        retries: int = 0,
-        timeout_sec: float = 8.0,
+        retries: int = 1,
+        timeout_sec: float = 9.0,
     ) -> Optional[pd.DataFrame]:
         interval = TIMEFRAMES[timeframe]
         n_bars = max(10, min(int(n_bars), 5000))
