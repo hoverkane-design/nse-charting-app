@@ -16,8 +16,10 @@ Upgraded Features:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -196,6 +198,9 @@ class NSEChartApp:
         self.show_bb: bool = False
         self.auto_strategy_lines: bool = True
         self.chart_mode: str = "candles"  # "candles" or "line" (close-line internal structure view)
+        self.live_enabled: bool = False
+        self.live_interval_sec: int = 60
+        self._scanning_active: bool = False
 
         # Replay state
         self.replay_active: bool = False
@@ -376,6 +381,14 @@ class NSEChartApp:
             func=self._on_reset_chart,
         )
         self.chart.topbar.button(
+            "live_btn",
+            "Live: OFF",
+            separator=False,
+            align="left",
+            toggle=False,
+            func=self._on_toggle_live,
+        )
+        self.chart.topbar.button(
             "refresh_btn",
             "Refresh",
             separator=False,
@@ -539,6 +552,9 @@ class NSEChartApp:
             self.full_df = df
 
             if df.empty:
+                self.enriched_df = pd.DataFrame()
+                self._current_strategy_drawings = []
+                self._apply_chart_mode(self.chart, pd.DataFrame(), is_main=True)
                 self.chart.set(pd.DataFrame())
                 self.chart.clear_markers()
                 self._clear_overlays()
@@ -546,7 +562,7 @@ class NSEChartApp:
                 self.chart.watermark(
                     f"No data for NSEKE:{self.symbol} ({self.timeframe})", font_size=24
                 )
-                self._update_status_text(custom=f"NSEKE:{self.symbol} ({self.timeframe}) — no data")
+                self._update_status_text(custom=f"NSEKE:{self.symbol} ({self.timeframe}) — no TradingView data")
                 return
 
             self.replay_active = False
@@ -1006,7 +1022,13 @@ class NSEChartApp:
 
         self._set_menu_ui(self.chart.topbar["symbol"], sym)
         self._load_main_chart(force_refresh=False)
-        self._load_mtf_chart(force_refresh=False)
+        if not self.full_df.empty:
+            self._load_mtf_chart(force_refresh=False)
+        else:
+            self.mtf_df = pd.DataFrame()
+            self.mtf_chart.set(pd.DataFrame())
+            self.mtf_chart.clear_markers()
+            self.mtf_chart.watermark(f"{sym} (No TradingView data)", font_size=18)
         self._populate_screener()
 
     def _on_symbol_change(self, chart: Chart) -> None:
@@ -1198,20 +1220,40 @@ class NSEChartApp:
         if sym:
             self._switch_symbol(sym)
 
+    def _on_toggle_live(self, chart: Chart) -> None:
+        self.live_enabled = not self.live_enabled
+        chart.topbar["live_btn"].set("Live: ON" if self.live_enabled else "Live: OFF")
+        if self.live_enabled:
+            self._update_status_text(
+                custom=f"Live auto-refresh ON (60s poll) — NSEKE:{self.symbol}"
+            )
+        else:
+            self._update_status_text()
+
+    async def _live_poll_loop(self) -> None:
+        """Background non-blocking live poll loop (updates active ticker every 60s when Live: ON)."""
+        while self.chart.is_alive:
+            await asyncio.sleep(self.live_interval_sec)
+            if not self.live_enabled or self.replay_active or self._scanning_active:
+                continue
+            try:
+                sym, tf = self.symbol, self.timeframe
+                df = await asyncio.to_thread(self.loader.refresh, sym, tf, 60, True)
+                if df is not None and not df.empty and sym == self.symbol and tf == self.timeframe:
+                    self.full_df = df
+                    self.last_source = f"live {datetime.now().strftime('%H:%M')}"
+                    self.enriched_df = compute_all_indicators(df)
+                    self._render_active_df(self.enriched_df)
+                    self._populate_screener()
+            except Exception as exc:
+                logger.warning("Live poll failed for %s (%s): %s", self.symbol, self.timeframe, exc)
+
     def _on_table_footer_click(self, _table, box_id: int) -> None:
         if box_id == 0:
-            scan_list = self.tickers[:15]
-            self._update_status_text(custom=f"Scanning 5-TF strategy signals for top {len(scan_list)} NSE stocks...")
-            self._set_spinner(self.chart, True)
-            try:
-                for sym in scan_list:
-                    for tf in TIMEFRAMES:
-                        if self.loader.get_sync_info(sym, tf) is None:
-                            self.loader.get_ohlcv(sym, tf, n_bars=DEFAULT_FETCH_BARS, force_refresh=False)
-                self._populate_screener()
-            finally:
-                self._set_spinner(self.chart, False)
-            self._update_status_text()
+            if self._scanning_active:
+                self._update_status_text(custom="Scan already running in background...")
+                return
+            asyncio.create_task(self._scan_watchlist_async())
         elif box_id == 1:
             if not self.enriched_df.empty:
                 out_path = self.loader.export_csv(
@@ -1219,14 +1261,47 @@ class NSEChartApp:
                 )
                 self._update_status_text(custom=f"Exported {out_path.name} -> exports/")
 
+    async def _scan_watchlist_async(self) -> None:
+        """Non-blocking background 5-TF screener scan so the desktop window never freezes."""
+        self._scanning_active = True
+        scan_list = self.tickers[:15]
+        self._set_spinner(self.chart, True)
+        try:
+            for idx, sym in enumerate(scan_list, start=1):
+                if not self.chart.is_alive:
+                    return
+                self._update_status_text(
+                    custom=f"Scanning ({idx}/{len(scan_list)}): {sym}..."
+                )
+                for tf in TIMEFRAMES:
+                    if self.loader.get_sync_info(sym, tf) is None:
+                        await asyncio.to_thread(
+                            self.loader.get_ohlcv, sym, tf, DEFAULT_FETCH_BARS, False
+                        )
+                        await asyncio.sleep(0.15)
+                self._populate_screener()
+        except Exception as exc:
+            logger.warning("Background scan error: %s", exc)
+        finally:
+            self._scanning_active = False
+            self._set_spinner(self.chart, False)
+            self._update_status_text()
+
     # ------------------------------------------------------------------
     # Launch
     # ------------------------------------------------------------------
+    async def _run_async(self) -> None:
+        poll_task = asyncio.create_task(self._live_poll_loop())
+        try:
+            await self.chart.show_async()
+        finally:
+            poll_task.cancel()
+
     def run(self) -> None:
         self._load_main_chart(force_refresh=False)
         self._load_mtf_chart(force_refresh=False)
         self._populate_screener()
-        self.chart.show(block=True)
+        asyncio.run(self._run_async())
 
 
 def main() -> None:

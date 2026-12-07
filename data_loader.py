@@ -60,8 +60,8 @@ SYMBOL_ALIASES: Dict[str, str] = {
     "WTKL": "WTK",   # Williamson Tea Kenya is listed as NSEKE:WTK on TradingView
 }
 
-# Complete Nairobi Securities Exchange (NSEKE) ticker universe (67 counters)
-# Core 5 first, followed by major liquid blue chips, then the rest alphabetically.
+# Verified & standard Nairobi Securities Exchange (NSEKE) equity counters on TradingView.
+# (Any unlisted/new NSE symbol can still be queried anytime via type-to-search.)
 NSE_WATCHLIST: List[str] = [
     # Core 5
     "SCOM",   # Safaricom Plc
@@ -79,12 +79,10 @@ NSE_WATCHLIST: List[str] = [
     "DTK",    # Diamond Trust Bank Kenya
     "SBIC",   # Stanbic Holdings Ltd
     "BKG",    # BK Group Plc
-    "FMLY",   # Family Bank Ltd
     "EABL",   # East African Breweries Ltd
     "BAT",    # British American Tobacco Kenya
     "KEGN",   # KenGen Plc
     "KPLC",   # Kenya Power & Lighting Company
-    "KPC",    # Kenya Pipeline Company
     "KNRE",   # Kenya Re-Insurance Corporation
     "JUB",    # Jubilee Holdings Ltd
     "CIC",    # CIC Insurance Group Ltd
@@ -96,9 +94,7 @@ NSE_WATCHLIST: List[str] = [
     "NMG",    # Nation Media Group
     "NSE",    # Nairobi Securities Exchange Ltd
     "KQ",     # Kenya Airways
-    # Full remaining NSE counters (alphabetical)
-    "ALP",    # ALP Real Estate Investment Trust
-    "AMAC",   # Africa Mega Agricorp
+    # Remaining NSEKE equities (alphabetical)
     "BOC",    # BOC Kenya Ltd
     "CABL",   # East African Cables
     "CGEN",   # Car & General Kenya Ltd
@@ -108,13 +104,9 @@ NSE_WATCHLIST: List[str] = [
     "FTGH",   # Flame Tree Group Holdings
     "GLD",    # Absa NewGold ETF
     "HAFR",   # Home Afrika Ltd
-    "HBE",    # Homeboyz Entertainment
     "KAPC",   # Kapchorua Tea Company Ltd
-    "KPLC-P4",# Kenya Power 4% Preference Shares
-    "KPLC-P7",# Kenya Power 7% Preference Shares
     "KUKZ",   # Kakuzi Ltd
     "KURV",   # Kurwitu Ventures Ltd
-    "LAPR",   # Laptrust Imara Income-REIT
     "LIMT",   # Limuru Tea Company Ltd
     "LKL",    # Longhorn Publishers Ltd
     "NBV",    # Nairobi Business Ventures Ltd
@@ -124,12 +116,9 @@ NSE_WATCHLIST: List[str] = [
     "SASN",   # Sasini Tea & Coffee Ltd
     "SCAN",   # WPP Scangroup Ltd
     "SGL",    # Standard Group Ltd
-    "SKL",    # Shri Krishana Overseas Ltd
     "SMER",   # Sameer Africa Plc
-    "SMWF",   # Satrix MSCI World Feeder ETF
     "TCL",    # TransCentury Plc
     "TPSE",   # TPS Eastern Africa (Serena)
-    "TRFC",   # TRIFIC Green USD I-REIT
     "UCHM",   # Uchumi Supermarket Ltd
     "UMME",   # Umeme Ltd
     "UNGA",   # Unga Group Ltd
@@ -295,9 +284,9 @@ class NSEDataLoader:
         self,
         symbol: str,
         timeframe: str,
-        n_bars: int = 5000,
-        retries: int = 1,
-        timeout_sec: float = 12.0,
+        n_bars: int = DEFAULT_FETCH_BARS,
+        retries: int = 0,
+        timeout_sec: float = 8.0,
     ) -> Optional[pd.DataFrame]:
         interval = TIMEFRAMES[timeframe]
         n_bars = max(10, min(int(n_bars), 5000))
