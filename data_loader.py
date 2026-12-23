@@ -467,6 +467,29 @@ class NSEDataLoader:
                 conn,
                 params=(sym, self.exchange, tf),
             )
+            # Keep the open live Weekly candle synced with newer Daily bars from the same week
+            # so 1W never lags behind 1D mid-week (e.g., Monday 1W close vs Tuesday/Friday 1D close).
+            if tf == "1W" and not df.empty:
+                last_w_ts = int(df["timestamp"].iloc[-1])
+                d_rows = conn.execute(
+                    """
+                    SELECT timestamp, open, high, low, close, volume
+                    FROM ohlcv
+                    WHERE symbol = ? AND exchange = ? AND timeframe = '1D' AND timestamp >= ?
+                    ORDER BY timestamp ASC
+                    """,
+                    (sym, self.exchange, last_w_ts),
+                ).fetchall()
+                if d_rows:
+                    w_hi = max(float(df["high"].iloc[-1]), max(float(r[2]) for r in d_rows))
+                    w_lo = min(float(df["low"].iloc[-1]), min(float(r[3]) for r in d_rows))
+                    w_close = float(d_rows[-1][4])
+                    w_vol = max(float(df["volume"].iloc[-1]), sum(float(r[5]) for r in d_rows))
+                    idx_last = df.index[-1]
+                    df.at[idx_last, "high"] = w_hi
+                    df.at[idx_last, "low"] = w_lo
+                    df.at[idx_last, "close"] = w_close
+                    df.at[idx_last, "volume"] = w_vol
         return self.format_for_chart(df)
 
     def get_sync_info(self, symbol: str, timeframe: str) -> Optional[Tuple[str, int]]:
@@ -540,7 +563,26 @@ class NSEDataLoader:
         )
         last_bar_date = datetime.fromtimestamp(last_ts, tz=timezone.utc).astimezone(EAT_TZ).date()
         if last_bar_date >= expected_ref:
-            return False
+            if tf != "1W":
+                return False
+            # For 1W, the bar timestamp is Monday's date; mid-week it is still stale if not synced
+            # after the latest completed NSE session close.
+            meta_w = self.get_sync_info(sym, tf)
+            if meta_w and meta_w[0]:
+                try:
+                    synced_dt = datetime.fromisoformat(meta_w[0])
+                    if synced_dt.tzinfo is None:
+                        synced_dt = synced_dt.replace(tzinfo=timezone.utc)
+                    synced_eat = synced_dt.astimezone(EAT_TZ)
+                    session_close_eat = datetime(
+                        expected_day.year, expected_day.month, expected_day.day, 15, 15, tzinfo=EAT_TZ
+                    )
+                    if synced_eat >= session_close_eat:
+                        return False
+                except Exception:
+                    return False
+            else:
+                return False
 
         if respect_cooldown:
             meta = self.get_sync_info(sym, tf)

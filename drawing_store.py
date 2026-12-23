@@ -140,8 +140,108 @@ _TV_DRAWING_ENHANCER_JS = r"""
             });
             tbDiv.appendChild(magBtn);
             handler.__nseToggleMagnet = () => { magnetOn = !magnetOn; syncMagBtn(); };
+
+            // Undo & Redo buttons for manual drawings on the left rail
+            const undoBtn = document.createElement('div');
+            undoBtn.className = 'toolbox-button nse-undo-btn';
+            undoBtn.title = 'Undo Drawing (Ctrl+Z)';
+            undoBtn.innerHTML = (
+                '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>' +
+                '</svg>'
+            );
+            undoBtn.style.color = '#94a3b8';
+            undoBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (handler.__nseUndoDrawing) handler.__nseUndoDrawing();
+            });
+            tbDiv.appendChild(undoBtn);
+
+            const redoBtn = document.createElement('div');
+            redoBtn.className = 'toolbox-button nse-redo-btn';
+            redoBtn.title = 'Redo Drawing (Ctrl+Y)';
+            redoBtn.innerHTML = (
+                '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                '<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>' +
+                '</svg>'
+            );
+            redoBtn.style.color = '#94a3b8';
+            redoBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (handler.__nseRedoDrawing) handler.__nseRedoDrawing();
+            });
+            tbDiv.appendChild(redoBtn);
         }
     } catch (e) {}
+
+    // Manual-drawing Undo / Redo snapshot stack (never touches auto-strategy lines)
+    const undoStack = [];
+    const redoStack = [];
+
+    function serializeDrawing(d) {
+        return {
+            type: d._type,
+            points: (d.points || []).map(p => (p ? { time: p.time, logical: p.logical, price: p.price } : null)),
+            options: Object.assign({}, d._options || {}),
+        };
+    }
+
+    function captureManualSnapshot() {
+        const all = handler.toolBox?._drawingTool?.drawings || [];
+        return JSON.stringify(all.filter(d => !(d._options && d._options.strategy)).map(serializeDrawing));
+    }
+
+    function recordUndoSnapshot() {
+        try {
+            const snap = captureManualSnapshot();
+            if (undoStack.length === 0 || undoStack[undoStack.length - 1] !== snap) {
+                undoStack.push(snap);
+                if (undoStack.length > 30) undoStack.shift();
+                redoStack.length = 0;
+            }
+        } catch (e) {}
+    }
+
+    function restoreManualSnapshot(snapJson) {
+        try {
+            const manual = JSON.parse(snapJson || '[]');
+            const all = handler.toolBox?._drawingTool?.drawings || [];
+            const stratOnly = all.filter(d => (d._options && d._options.strategy)).map(serializeDrawing);
+            const combined = manual.concat(stratOnly);
+            handler.toolBox.clearDrawings();
+            if (combined.length > 0) {
+                handler.toolBox.loadDrawings(combined);
+                try { handler.toolBox._drawingTool.repositionOnTime(); } catch (e) {}
+            }
+            hideFloatBar();
+            renderLabels();
+            handler.toolBox.saveDrawings();
+        } catch (e) {}
+    }
+
+    handler.__nseUndoDrawing = function() {
+        if (undoStack.length === 0) return;
+        const cur = captureManualSnapshot();
+        if (undoStack[undoStack.length - 1] === cur && undoStack.length > 1) {
+            redoStack.push(undoStack.pop());
+        } else if (undoStack[undoStack.length - 1] !== cur) {
+            redoStack.push(cur);
+        } else {
+            return;
+        }
+        const prev = undoStack[undoStack.length - 1];
+        if (prev != null) restoreManualSnapshot(prev);
+    };
+
+    handler.__nseRedoDrawing = function() {
+        if (redoStack.length === 0) return;
+        const next = redoStack.pop();
+        undoStack.push(next);
+        restoreManualSnapshot(next);
+    };
+    setTimeout(recordUndoSnapshot, 250);
 
     // OHLC Weak-Magnet Snapper (like TradingView's Weak Magnet)
     function snapParamToOHLC(param) {
@@ -196,6 +296,7 @@ _TV_DRAWING_ENHANCER_JS = r"""
                     try {
                         newest.applyOptions(getCleanDrawOpts(newest._type));
                         handler.toolBox.saveDrawings();
+                        recordUndoSnapshot();
                         selectDrawing(newest);
                     } catch (e) {}
                 }
@@ -742,25 +843,30 @@ _TV_DRAWING_ENHANCER_JS = r"""
     // Keyboard shortcuts: Delete/Backspace deletes selected drawing, M toggles Magnet, Esc closes bar
     document.addEventListener('keydown', (ev) => {
         if (window.textBoxFocused) return;
-        if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
-            setTimeout(() => {
-                try {
-                    if (handler.toolBox) {
-                        hideFloatBar();
-                        renderLabels();
-                        handler.toolBox.saveDrawings();
-                    }
-                } catch (e) {}
-            }, 80);
+        if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ' && !ev.shiftKey) {
+            ev.preventDefault();
+            if (handler.__nseUndoDrawing) handler.__nseUndoDrawing();
+        } else if ((ev.ctrlKey || ev.metaKey) && (ev.code === 'KeyY' || (ev.shiftKey && ev.code === 'KeyZ'))) {
+            ev.preventDefault();
+            if (handler.__nseRedoDrawing) handler.__nseRedoDrawing();
         } else if ((ev.key === 'Delete' || ev.key === 'Backspace') && selectedDrawing) {
             ev.preventDefault();
             handler.toolBox._drawingTool.delete(selectedDrawing);
             hideFloatBar();
             renderLabels();
             handler.toolBox.saveDrawings();
+            recordUndoSnapshot();
         } else if (ev.key === 'Escape') {
             closeModal();
             hideFloatBar();
+            try {
+                const dt = handler.toolBox?._drawingTool;
+                if (dt) {
+                    dt._isDrawing = false;
+                    dt._activeDrawing = null;
+                    if (dt.stopDrawing) dt.stopDrawing();
+                }
+            } catch (e) {}
         } else if ((ev.key === 'm' || ev.key === 'M') && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
             if (handler.__nseToggleMagnet) handler.__nseToggleMagnet();
         }

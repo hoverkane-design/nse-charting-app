@@ -710,6 +710,14 @@ class NSEChartApp:
             func=self._on_toggle_auto_lines,
         )
         self.chart.topbar.button(
+            "redo_lines_btn",
+            "Redo",
+            separator=False,
+            align="left",
+            toggle=False,
+            func=self._on_redo_lines,
+        )
+        self.chart.topbar.button(
             "strategy_btn",
             "Strategy",
             separator=False,
@@ -1740,6 +1748,38 @@ class NSEChartApp:
             self._render_active_df(active)
             self._load_mtf_chart(force_refresh=False)
         self._update_status_text()
+
+    def _on_redo_lines(self, _chart: Chart) -> None:
+        """
+        Force-cancel any stuck drawing tool, refresh OHLCV if stale, and cleanly
+        recalculate & redraw all structure lines, AOI, markers, and price headers
+        from scratch on both Main and MTF charts.
+        """
+        # Cancel any stuck interactive drawing tool state in JS first
+        for target in (self.chart, self.mtf_chart):
+            target.run_script(
+                f"""
+                ;(function() {{
+                    try {{
+                        const dt = {target.id}.toolBox && {target.id}.toolBox._drawingTool;
+                        if (dt) {{
+                            dt._isDrawing = false;
+                            dt._activeDrawing = null;
+                            if (dt.stopDrawing) dt.stopDrawing();
+                        }}
+                    }} catch (e) {{}}
+                }})();
+                """
+            )
+        self.auto_strategy_lines = True
+        self._safe_set_button(self.chart.topbar["auto_lines_btn"], "Auto: ON")
+        if self.drawings.hidden:
+            self.drawings.hidden = False
+            self._safe_set_button(self.chart.topbar["hide_btn"], "Hide")
+        self._update_status_text(custom=f"Redoing structure lines for NSEKE:{self.symbol} ({self.timeframe})...")
+        self._load_main_chart(force_refresh=True)
+        self._load_mtf_chart(force_refresh=True)
+        self._on_reset_chart(self.chart)
 
     def _on_reset_chart(self, _chart: Chart) -> None:
         """Reset zoom, time scale, and price auto-scale across all chart panes (TradingView Reset)."""

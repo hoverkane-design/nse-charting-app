@@ -665,7 +665,12 @@ def _detect_flat_channel_range(
     times: np.ndarray,
     tf_code: str,
 ) -> Optional[Tuple[SwingPivot, SwingPivot]]:
-    """Detect ultra-tight pinned flat channels (e.g. <=2.2% range over 14-16 bars with no drift)."""
+    """
+    Detect pinned sideways boxes where price oscillates horizontally with negligible net drift:
+      - Ultra-tight flat channels (<=2.4% range over 14-16 bars)
+      - Tight horizontal multi-touch consolidation boxes (<=5.5% range over 16 bars with
+        near-zero net drift and both ceiling & floor tested >=2x, e.g. CTUM 1D/4H 16.55-17.40).
+    """
     if tf_code == "1W":
         return None
     win = 16 if tf_code == "1D" else 14
@@ -674,17 +679,35 @@ def _detect_flat_channel_range(
     seg = closes[-win:]
     hi_v = float(np.max(seg))
     lo_v = float(np.min(seg))
-    if lo_v <= 0 or hi_v <= lo_v:
+    rng = hi_v - lo_v
+    if lo_v <= 0 or rng <= 0:
         return None
-    span_pct = (hi_v - lo_v) / lo_v
-    max_flat_span = 0.024 if tf_code == "1D" else 0.022
-    if span_pct > max_flat_span:
-        return None
+    span_pct = rng / lo_v
     mid1 = float(np.mean(seg[: win // 2]))
     mid2 = float(np.mean(seg[win // 2 :]))
-    drift = abs(mid2 - mid1) / max(hi_v - lo_v, 1e-6)
-    if drift > 0.28:
+    drift = abs(mid2 - mid1) / max(rng, 1e-6)
+
+    max_flat_span = 0.024 if tf_code == "1D" else 0.022
+    is_ultra_flat = (span_pct <= max_flat_span and drift <= 0.28)
+
+    # Tight horizontal box (up to 5.5% span) with flat drift, zero breakout, and >=2 upper + >=2 lower tests
+    last_c = float(seg[-1])
+    net_move = abs(last_c - float(seg[0])) / max(rng, 1e-6)
+    inside_box = (lo_v + 0.12 * rng) <= last_c <= (hi_v - 0.12 * rng)
+    upper_tests = int(np.sum(seg >= (hi_v - 0.28 * rng)))
+    lower_tests = int(np.sum(seg <= (lo_v + 0.28 * rng)))
+    is_tight_box = (
+        span_pct <= 0.055
+        and drift <= 0.20
+        and net_move <= 0.35
+        and inside_box
+        and upper_tests >= 2
+        and lower_tests >= 2
+    )
+
+    if not (is_ultra_flat or is_tight_box):
         return None
+
     base_idx = len(closes) - win
     hi_i = base_idx + int(np.argmax(seg))
     lo_i = base_idx + int(np.argmin(seg))
