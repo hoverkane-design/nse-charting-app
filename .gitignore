@@ -16,6 +16,8 @@ nse_data.db-shm
 drawings.json
 drawings.json.tmp
 exports/
+logs/
+*.log
 
 # OS / IDE
 .DS_Store

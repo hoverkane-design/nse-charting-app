@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import multiprocessing as mp
+import re
 import sys
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -35,29 +37,29 @@ from data_loader import (
     NSEDataLoader,
 )
 from drawing_store import DrawingStore
-from indicators import compute_all_indicators, scan_cached_nse, series_df
+from indicators import ScreenerRow, compute_all_indicators, scan_cached_nse, series_df
+from safe_webview import install_safe_webview, setup_crash_logging, show_error_dialog
+from backtester import backtest_watchlist, run_backtest
 from strategy import (
     analyze_timeframe_df,
+    compute_buy_plan,
     generate_strategy_overlay,
     run_top_down_analysis,
 )
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
 logger = logging.getLogger("nse_app")
 
-# TradingView-inspired dark theme colors
-BG_COLOR = "#0d1117"
+# TradingView Supercharts dark theme palette
+BG_COLOR = "#131722"
 PANEL_BG = "#131722"
-GRID_COLOR = "rgba(42, 46, 57, 0.45)"
+CHROME_BG = "#1e222d"
+GRID_COLOR = "rgba(42, 46, 57, 0.30)"
 TEXT_COLOR = "#d1d4dc"
 BORDER_COLOR = "#2a2e39"
-UP_COLOR = "#26a69a"
-DOWN_COLOR = "#ef5350"
-VOL_UP = "rgba(38, 166, 154, 0.45)"
-VOL_DOWN = "rgba(239, 83, 80, 0.45)"
+UP_COLOR = "#089981"
+DOWN_COLOR = "#f23645"
+VOL_UP = "rgba(8, 153, 129, 0.36)"
+VOL_DOWN = "rgba(242, 54, 69, 0.36)"
 
 DEFAULT_TICKER = "SCOM"
 DEFAULT_TIMEFRAME = "1D"
@@ -112,8 +114,71 @@ _STRATEGY_MODAL_JS = r"""
         return 'rgba(148,163,184,0.18);border:1px solid #64748b;color:#cbd5e1';
     }
 
+    function planAccent(col) {
+        if (col === 'green') return { border: '#10b981', bg: 'rgba(16,185,129,0.16)', fg: '#6ee7b7' };
+        if (col === 'blue') return { border: '#38bdf8', bg: 'rgba(56,189,248,0.16)', fg: '#7dd3fc' };
+        if (col === 'amber') return { border: '#f59e0b', bg: 'rgba(245,158,11,0.16)', fg: '#fcd34d' };
+        if (col === 'red') return { border: '#ef5350', bg: 'rgba(239,83,80,0.16)', fg: '#fca5a5' };
+        return { border: '#64748b', bg: 'rgba(100,116,139,0.16)', fg: '#cbd5e1' };
+    }
+
+    function fmtKes(v) {
+        return (v != null && !isNaN(v)) ? ('KES ' + Number(v).toFixed(2)) : '--';
+    }
+
     window.__nseStrategyModal = {
         show: function(report) {
+            const tp = report.trade_plan || {};
+            const acc = planAccent(tp.action_color);
+            const hasZone = tp.buy_low != null && tp.buy_high != null;
+            const buyZoneTxt = hasZone
+                ? `KES ${Number(tp.buy_low).toFixed(2)} – ${Number(tp.buy_high).toFixed(2)}`
+                : (tp.breakout_trigger != null ? `Only on close > KES ${Number(tp.breakout_trigger).toFixed(2)}` : '--');
+            const brkTxt = (hasZone && tp.breakout_trigger != null)
+                ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px;">Breakout trigger: &gt; KES ${Number(tp.breakout_trigger).toFixed(2)}</div>`
+                : '';
+            const slTxt = tp.stop_loss != null
+                ? `${fmtKes(tp.stop_loss)}${tp.risk_pct != null ? ' (-' + Number(tp.risk_pct).toFixed(1) + '%)' : ''}`
+                : '--';
+            const tp1Txt = tp.target_1 != null
+                ? `${fmtKes(tp.target_1)}${tp.upside_pct != null ? ' (+' + Number(tp.upside_pct).toFixed(1) + '%)' : ''}`
+                : '--';
+            const rrTxt = tp.rr_ratio != null ? `1 : ${Number(tp.rr_ratio).toFixed(1)}` : '--';
+
+            const tradePlanHtml = tp.action_label ? `
+                <div style="background:#0b1220;border:1px solid ${acc.border};border-left:4px solid ${acc.border};border-radius:8px;padding:12px 14px;margin-bottom:14px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+                        <div style="font-weight:700;color:#f8fafc;font-size:13px;">
+                            Where to Buy — Structural Trade Plan (${esc(tp.tf || '1D')})
+                        </div>
+                        <span style="padding:3px 9px;border-radius:5px;font-size:11px;font-weight:700;background:${acc.bg};border:1px solid ${acc.border};color:${acc.fg};">
+                            ${esc(tp.action_label)}
+                        </span>
+                    </div>
+                    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:9px;">
+                        <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:7px 9px;">
+                            <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Buy Zone</div>
+                            <div style="font-weight:700;color:${hasZone ? '#34d399' : '#fca5a5'};margin-top:2px;">${buyZoneTxt}</div>
+                            ${brkTxt}
+                        </div>
+                        <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:7px 9px;">
+                            <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Stop-Loss (HL)</div>
+                            <div style="font-weight:700;color:#f87171;margin-top:2px;">${slTxt}</div>
+                        </div>
+                        <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:7px 9px;">
+                            <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Target 1 (BOS)</div>
+                            <div style="font-weight:700;color:#38bdf8;margin-top:2px;">${tp1Txt}</div>
+                            ${tp.target_2 != null ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px;">TP2: ${fmtKes(tp.target_2)}</div>` : ''}
+                        </div>
+                        <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:7px 9px;">
+                            <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Risk : Reward</div>
+                            <div style="font-weight:700;color:#fbbf24;margin-top:2px;">${rrTxt}</div>
+                        </div>
+                    </div>
+                    <div style="font-size:12px;line-height:1.45;color:#cbd5e1;">${esc(tp.reason || '')}</div>
+                </div>
+            ` : '';
+
             const rowsHtml = (report.rows || []).map(r => `
                 <tr style="border-bottom:1px solid #1e293b;">
                     <td style="padding:7px 8px;font-weight:700;">${esc(r.tf)} <span style="color:#64748b;font-weight:400;">(${esc(r.code)})</span></td>
@@ -153,6 +218,8 @@ _STRATEGY_MODAL_JS = r"""
                     <strong>Overall Read:</strong> ${esc(report.headline)}
                 </div>
 
+                ${tradePlanHtml}
+
                 <table style="width:100%;border-collapse:collapse;margin-bottom:14px;font-size:12px;">
                     <thead>
                         <tr style="border-bottom:1px solid #334155;color:#94a3b8;text-align:left;">
@@ -172,6 +239,297 @@ _STRATEGY_MODAL_JS = r"""
 
             const closeBtn = document.getElementById('nse-strat-close');
             if (closeBtn) closeBtn.onclick = () => { backdrop.style.display = 'none'; };
+            backdrop.style.display = 'flex';
+        },
+        hide: function() {
+            backdrop.style.display = 'none';
+        }
+    };
+})();
+"""
+
+# Floating Historical Strategy Backtester Modal (single-ticker + 12-ticker NSE benchmark)
+_BACKTEST_MODAL_JS = r"""
+;(function() {
+    if (window.__nseBacktestModal) return;
+
+    const backdrop = document.createElement('div');
+    backdrop.style.cssText = (
+        'position:fixed;inset:0;background:rgba(0,0,0,0.62);z-index:25500;' +
+        'display:none;align-items:center;justify-content:center;'
+    );
+
+    const panel = document.createElement('div');
+    panel.style.cssText = (
+        'width:860px;max-width:94vw;max-height:88vh;overflow-y:auto;' +
+        'background:#111622;border:1px solid #334155;border-radius:10px;' +
+        'box-shadow:0 20px 55px rgba(0,0,0,0.8);padding:18px 20px;color:#e2e8f0;' +
+        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:13px;'
+    );
+    backdrop.appendChild(panel);
+    document.body.appendChild(backdrop);
+
+    backdrop.addEventListener('mousedown', (ev) => {
+        if (ev.target === backdrop) backdrop.style.display = 'none';
+    });
+    document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && backdrop.style.display === 'flex') {
+            backdrop.style.display = 'none';
+        }
+    });
+
+    function esc(s) {
+        return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+
+    function pctColor(v) {
+        return Number(v) >= 0 ? '#26a69a' : '#ef5350';
+    }
+
+    function fmtPct(v) {
+        const n = Number(v || 0);
+        return (n >= 0 ? '+' : '') + n.toFixed(2) + '%';
+    }
+
+    function emitAction(arg) {
+        if (typeof window.callbackFunction === 'function') {
+            window.callbackFunction('nse_backtest_action_~_' + arg);
+        }
+    }
+
+    function renderEquitySvg(curve) {
+        if (!curve || curve.length < 2) {
+            return '<div style="color:#94a3b8;padding:18px;text-align:center;">Not enough points to plot equity curve.</div>';
+        }
+        const W = 790, H = 155, padL = 56, padR = 16, padT = 14, padB = 22;
+        const vals = [];
+        curve.forEach(pt => { vals.push(Number(pt.strategy), Number(pt.buy_hold)); });
+        let minV = Math.min(...vals), maxV = Math.max(...vals);
+        if (maxV - minV < 1) { maxV += 1; minV -= 1; }
+        const spanV = maxV - minV;
+        const n = curve.length;
+        const sx = i => padL + (i / (n - 1)) * (W - padL - padR);
+        const sy = v => padT + (1 - (v - minV) / spanV) * (H - padT - padB);
+
+        const stratPts = curve.map((pt, i) => `${sx(i).toFixed(1)},${sy(pt.strategy).toFixed(1)}`).join(' ');
+        const bhPts = curve.map((pt, i) => `${sx(i).toFixed(1)},${sy(pt.buy_hold).toFixed(1)}`).join(' ');
+        const baseY = sy(100000).toFixed(1);
+        const lastStrat = curve[n - 1].strategy;
+        const stratColor = lastStrat >= 100000 ? '#26a69a' : '#f59e0b';
+
+        return `
+            <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:155px;display:block;background:#0d1117;border:1px solid #1e293b;border-radius:6px;">
+                <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#334155" stroke-dasharray="3,3" stroke-width="1" />
+                <polyline fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4,3" points="${bhPts}" />
+                <polyline fill="none" stroke="${stratColor}" stroke-width="2.4" points="${stratPts}" />
+                <text x="6" y="${padT + 8}" fill="#94a3b8" font-size="10">${Math.round(maxV).toLocaleString()}</text>
+                <text x="6" y="${H - padB}" fill="#94a3b8" font-size="10">${Math.round(minV).toLocaleString()}</text>
+                <text x="${padL}" y="${H - 6}" fill="#64748b" font-size="10">${esc(curve[0].date)}</text>
+                <text x="${W - padR - 64}" y="${H - 6}" fill="#64748b" font-size="10">${esc(curve[n - 1].date)}</text>
+                <text x="${padL + 8}" y="${padT + 10}" fill="${stratColor}" font-size="11" font-weight="700">● Strategy Equity (KES ${Math.round(lastStrat).toLocaleString()})</text>
+                <text x="${padL + 245}" y="${padT + 10}" fill="#94a3b8" font-size="11">--- Buy &amp; Hold (KES ${Math.round(curve[n - 1].buy_hold).toLocaleString()})</text>
+            </svg>
+        `;
+    }
+
+    function reasonBadge(reason) {
+        if (reason === 'TP_HIT') return '<span style="padding:2px 6px;border-radius:4px;background:rgba(38,166,154,0.2);color:#5eead4;font-size:11px;font-weight:700;">TP HIT</span>';
+        if (reason === 'STOP_LOSS') return '<span style="padding:2px 6px;border-radius:4px;background:rgba(239,83,80,0.2);color:#fca5a5;font-size:11px;font-weight:700;">STOP LOSS</span>';
+        if (reason === 'CHOCH_EXIT') return '<span style="padding:2px 6px;border-radius:4px;background:rgba(245,158,11,0.2);color:#fcd34d;font-size:11px;font-weight:700;">CHoCH EXIT</span>';
+        return '<span style="padding:2px 6px;border-radius:4px;background:rgba(56,189,248,0.2);color:#7dd3fc;font-size:11px;font-weight:700;">OPEN</span>';
+    }
+
+    window.__nseBacktestModal = {
+        showLoading: function(msg) {
+            panel.innerHTML = `
+                <div style="padding:36px 20px;text-align:center;">
+                    <div style="font-size:15px;font-weight:700;color:#38bdf8;margin-bottom:8px;">Running Zero-Lookahead Strategy Backtest...</div>
+                    <div style="color:#94a3b8;font-size:12px;">${esc(msg || 'Evaluating Close-Line Top-Down 1W + 1D bars')}</div>
+                </div>
+            `;
+            backdrop.style.display = 'flex';
+        },
+        showResult: function(res) {
+            if (!res || !res.ok) {
+                panel.innerHTML = `
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                        <strong style="color:#fca5a5;">Backtest Unavailable</strong>
+                        <button id="nse-bt-close" style="background:#1e293b;border:none;color:#e2e8f0;padding:5px 10px;border-radius:5px;cursor:pointer;">Close</button>
+                    </div>
+                    <div style="color:#cbd5e1;">${esc((res && res.error) || 'Unknown backtest error')}</div>
+                `;
+                document.getElementById('nse-bt-close').onclick = () => { backdrop.style.display = 'none'; };
+                backdrop.style.display = 'flex';
+                return;
+            }
+
+            const feeDrag = (Number(res.gross_return_pct || 0) - Number(res.net_return_pct || 0)).toFixed(2);
+            const tradesHtml = (res.trades || []).length ? (res.trades || []).map(t => `
+                <tr style="border-bottom:1px solid #1e293b;">
+                    <td style="padding:6px 7px;color:#cbd5e1;">${esc(t.entry_date)}</td>
+                    <td style="padding:6px 7px;color:#cbd5e1;">${esc(t.exit_date)}</td>
+                    <td style="padding:6px 7px;text-align:right;">${Number(t.entry_price).toFixed(2)}</td>
+                    <td style="padding:6px 7px;text-align:right;">${Number(t.exit_price).toFixed(2)}</td>
+                    <td style="padding:6px 7px;text-align:right;color:${pctColor(t.gross_return_pct)};">${fmtPct(t.gross_return_pct)}</td>
+                    <td style="padding:6px 7px;text-align:right;font-weight:700;color:${pctColor(t.net_return_pct)};">${fmtPct(t.net_return_pct)}</td>
+                    <td style="padding:6px 7px;text-align:right;color:${pctColor(t.r_multiple)};">${Number(t.r_multiple) >= 0 ? '+' : ''}${Number(t.r_multiple).toFixed(2)}R</td>
+                    <td style="padding:6px 7px;text-align:right;color:#94a3b8;">${esc(t.bars_held)}d</td>
+                    <td style="padding:6px 7px;">${reasonBadge(t.exit_reason)}</td>
+                    <td style="padding:6px 7px;color:#94a3b8;font-size:11px;">${esc(t.entry_setup)}</td>
+                </tr>
+            `).join('') : '<tr><td colspan="10" style="padding:14px;text-align:center;color:#94a3b8;">No qualifying 1W+1D bullish setups triggered in this window (stayed in cash).</td></tr>';
+
+            panel.innerHTML = `
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;border-bottom:1px solid #1e293b;padding-bottom:10px;gap:10px;flex-wrap:wrap;">
+                    <div>
+                        <div style="font-size:16px;font-weight:700;color:#f8fafc;">
+                            Strategy Backtest — NSEKE:${esc(res.symbol)}
+                        </div>
+                        <div style="font-size:11px;color:#94a3b8;margin-top:2px;">
+                            ${esc(res.period_start)} → ${esc(res.period_end)} (${esc(res.bars_tested)} 2H bars) • 4-TF All-Bullish (1W+1D+4H+2H) + 4-TF AOI • 2H Entry • Fee: ${esc(res.fee_pct_per_side)}%/side
+                        </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;">
+                        <button id="nse-bt-bench" style="background:#0ea5e9;border:none;color:#020617;padding:6px 11px;border-radius:5px;cursor:pointer;font-weight:700;font-size:12px;">Benchmark Top 12 NSE</button>
+                        <button id="nse-bt-close" style="background:#1e293b;border:none;color:#e2e8f0;padding:6px 11px;border-radius:5px;cursor:pointer;font-weight:600;">Close</button>
+                    </div>
+                </div>
+
+                <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-bottom:12px;">
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Net Return</div>
+                        <div style="font-size:15px;font-weight:700;color:${pctColor(res.net_return_pct)};margin-top:2px;">${fmtPct(res.net_return_pct)}</div>
+                        <div style="font-size:10px;color:#64748b;">KES ${Math.round(res.final_equity).toLocaleString()}</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Gross (0% Fee)</div>
+                        <div style="font-size:15px;font-weight:700;color:${pctColor(res.gross_return_pct)};margin-top:2px;">${fmtPct(res.gross_return_pct)}</div>
+                        <div style="font-size:10px;color:#f59e0b;">Fee drag: -${feeDrag}%</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Buy &amp; Hold</div>
+                        <div style="font-size:15px;font-weight:700;color:${pctColor(res.buy_hold_return_pct)};margin-top:2px;">${fmtPct(res.buy_hold_return_pct)}</div>
+                        <div style="font-size:10px;color:#64748b;">Same window</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Win Rate</div>
+                        <div style="font-size:15px;font-weight:700;color:#38bdf8;margin-top:2px;">${Number(res.win_rate_pct).toFixed(1)}%</div>
+                        <div style="font-size:10px;color:#64748b;">${esc(res.wins)}W / ${esc(res.losses)}L (${esc(res.total_trades)})</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Profit Factor</div>
+                        <div style="font-size:15px;font-weight:700;color:#fbbf24;margin-top:2px;">${Number(res.profit_factor).toFixed(2)}</div>
+                        <div style="font-size:10px;color:#64748b;">Avg R: ${Number(res.avg_r_multiple) >= 0 ? '+' : ''}${Number(res.avg_r_multiple).toFixed(2)}R</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Max Drawdown</div>
+                        <div style="font-size:15px;font-weight:700;color:#f87171;margin-top:2px;">-${Number(res.max_drawdown_pct).toFixed(1)}%</div>
+                        <div style="font-size:10px;color:#64748b;">Avg hold: ${esc(res.avg_bars_held)}d</div>
+                    </div>
+                </div>
+
+                <div style="margin-bottom:12px;">${renderEquitySvg(res.equity_curve)}</div>
+
+                <div style="font-weight:700;color:#f8fafc;margin-bottom:6px;font-size:12px;">Simulated Trade Log (Strict Zero-Lookahead, 4-TF All-Bullish + 4-TF AOI, Next-2H Open Entry)</div>
+                <div style="max-height:240px;overflow-y:auto;border:1px solid #1e293b;border-radius:6px;">
+                    <table style="width:100%;border-collapse:collapse;font-size:11.5px;">
+                        <thead>
+                            <tr style="border-bottom:1px solid #334155;color:#94a3b8;background:#0d1117;text-align:left;">
+                                <th style="padding:6px 7px;">Entry</th>
+                                <th style="padding:6px 7px;">Exit</th>
+                                <th style="padding:6px 7px;text-align:right;">In</th>
+                                <th style="padding:6px 7px;text-align:right;">Out</th>
+                                <th style="padding:6px 7px;text-align:right;">Gross</th>
+                                <th style="padding:6px 7px;text-align:right;">Net</th>
+                                <th style="padding:6px 7px;text-align:right;">R</th>
+                                <th style="padding:6px 7px;text-align:right;">Hold</th>
+                                <th style="padding:6px 7px;">Reason</th>
+                                <th style="padding:6px 7px;">Setup</th>
+                            </tr>
+                        </thead>
+                        <tbody>${tradesHtml}</tbody>
+                    </table>
+                </div>
+            `;
+
+            document.getElementById('nse-bt-close').onclick = () => { backdrop.style.display = 'none'; };
+            document.getElementById('nse-bt-bench').onclick = () => {
+                window.__nseBacktestModal.showLoading('Benchmarking Top 12 NSE Tickers (1W+1D+4H+2H + 4-TF AOI)...');
+                emitAction('benchmark');
+            };
+            backdrop.style.display = 'flex';
+        },
+        showBenchmark: function(bench) {
+            const rowsHtml = (bench.rows || []).map(r => `
+                <tr class="nse-bt-row" data-sym="${esc(r.symbol)}" style="border-bottom:1px solid #1e293b;cursor:pointer;">
+                    <td style="padding:7px 8px;font-weight:700;color:#fbbf24;">${esc(r.symbol)}</td>
+                    <td style="padding:7px 8px;text-align:right;">${esc(r.trades)}</td>
+                    <td style="padding:7px 8px;text-align:right;color:#38bdf8;">${Number(r.win_rate_pct).toFixed(1)}%</td>
+                    <td style="padding:7px 8px;text-align:right;font-weight:700;color:${pctColor(r.net_return_pct)};">${fmtPct(r.net_return_pct)}</td>
+                    <td style="padding:7px 8px;text-align:right;color:${pctColor(r.gross_return_pct)};">${fmtPct(r.gross_return_pct)}</td>
+                    <td style="padding:7px 8px;text-align:right;color:${pctColor(r.buy_hold_return_pct)};">${fmtPct(r.buy_hold_return_pct)}</td>
+                    <td style="padding:7px 8px;text-align:right;color:#fbbf24;">${Number(r.profit_factor).toFixed(2)}</td>
+                    <td style="padding:7px 8px;text-align:right;color:#f87171;">-${Number(r.max_drawdown_pct).toFixed(1)}%</td>
+                    <td style="padding:7px 8px;text-align:right;color:${pctColor(r.avg_r_multiple)};">${Number(r.avg_r_multiple) >= 0 ? '+' : ''}${Number(r.avg_r_multiple).toFixed(2)}R</td>
+                </tr>
+            `).join('');
+
+            panel.innerHTML = `
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;border-bottom:1px solid #1e293b;padding-bottom:10px;">
+                    <div>
+                        <div style="font-size:16px;font-weight:700;color:#f8fafc;">
+                            NSE Top-12 Strategy Backtest Benchmark
+                        </div>
+                        <div style="font-size:11px;color:#94a3b8;margin-top:2px;">
+                            ${esc(bench.lookback_bars)} 2H bars • 4-TF All-Bullish (1W+1D+4H+2H) + 4-TF AOI • Fee: ${esc(bench.fee_pct_per_side)}%/side • Click any ticker row to inspect its equity curve &amp; trades
+                        </div>
+                    </div>
+                    <button id="nse-bt-close" style="background:#1e293b;border:none;color:#e2e8f0;padding:6px 11px;border-radius:5px;cursor:pointer;font-weight:600;">Close</button>
+                </div>
+
+                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;">
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Avg Win Rate</div>
+                        <div style="font-size:15px;font-weight:700;color:#38bdf8;margin-top:2px;">${Number(bench.avg_win_rate_pct).toFixed(1)}%</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Avg Net Return (After 4.2% RT Fee)</div>
+                        <div style="font-size:15px;font-weight:700;color:${pctColor(bench.avg_net_return_pct)};margin-top:2px;">${fmtPct(bench.avg_net_return_pct)}</div>
+                    </div>
+                    <div style="background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:8px 10px;">
+                        <div style="font-size:10px;color:#94a3b8;text-transform:uppercase;">Avg Max Drawdown</div>
+                        <div style="font-size:15px;font-weight:700;color:#f87171;margin-top:2px;">-${Number(bench.avg_max_drawdown_pct).toFixed(1)}%</div>
+                    </div>
+                </div>
+
+                <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                    <thead>
+                        <tr style="border-bottom:1px solid #334155;color:#94a3b8;background:#0d1117;text-align:left;">
+                            <th style="padding:7px 8px;">Ticker</th>
+                            <th style="padding:7px 8px;text-align:right;">Trades</th>
+                            <th style="padding:7px 8px;text-align:right;">Win %</th>
+                            <th style="padding:7px 8px;text-align:right;">Net %</th>
+                            <th style="padding:7px 8px;text-align:right;">Gross %</th>
+                            <th style="padding:7px 8px;text-align:right;">B&amp;H %</th>
+                            <th style="padding:7px 8px;text-align:right;">PF</th>
+                            <th style="padding:7px 8px;text-align:right;">Max DD</th>
+                            <th style="padding:7px 8px;text-align:right;">Avg R</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+            `;
+
+            document.getElementById('nse-bt-close').onclick = () => { backdrop.style.display = 'none'; };
+            panel.querySelectorAll('.nse-bt-row').forEach(tr => {
+                tr.onclick = () => {
+                    const sym = tr.getAttribute('data-sym');
+                    if (sym) {
+                        window.__nseBacktestModal.showLoading('Running backtest for ' + sym + '...');
+                        emitAction('ticker:' + sym);
+                    }
+                };
+            });
             backdrop.style.display = 'flex';
         },
         hide: function() {
@@ -202,6 +560,9 @@ class NSEChartApp:
         self.live_enabled: bool = False
         self.live_interval_sec: int = 60
         self._scanning_active: bool = False
+        self._scan_task: Optional[asyncio.Task] = None
+        self._screener_cache: Optional[Dict[str, ScreenerRow]] = None
+        self._table_row_ids: Dict[str, int] = {}
 
         # Replay state
         self.replay_active: bool = False
@@ -212,7 +573,10 @@ class NSEChartApp:
         self.last_source: str = "cache"
         self._current_strategy_drawings: List[Dict[str, Any]] = []
         self._current_mtf_strategy_drawings: List[Dict[str, Any]] = []
+        self._current_strategy_markers: List[Dict[str, Any]] = []
+        self._current_mtf_strategy_markers: List[Dict[str, Any]] = []
         self._current_strategy_state: str = ""
+        self._current_buy_plan: Dict[str, Any] = {}
 
         # Active indicator & line-chart series references
         self._overlay_lines: Dict[str, object] = {}
@@ -267,6 +631,26 @@ class NSEChartApp:
             """
         )
 
+    @staticmethod
+    def _safe_set_textbox(widget: Any, text: str) -> None:
+        """Escape text via JSON so quotes/newlines/backslashes never break JS evaluation."""
+        clean = str(text or "").replace("\r", " ").replace("\n", " ").strip()
+        widget.value = clean
+        widget.run_script(f";if ({widget.id}) {widget.id}.innerText = {json.dumps(clean)};")
+
+    @staticmethod
+    def _safe_set_button(widget: Any, text: str) -> None:
+        """Escape button text via JSON so quotes/special chars never break JS evaluation."""
+        clean = str(text or "")
+        widget.run_script(
+            f";if ({widget.id} && {widget.id}.elem) {widget.id}.elem.innerText = {json.dumps(clean)};"
+        )
+
+    @staticmethod
+    def _safe_js_label(text: str) -> str:
+        """Strip characters that break lightweight-charts' unescaped watermark/legend JS strings."""
+        return str(text or "").replace("\\", "/").replace("'", "").replace('"', "").replace("\n", " ").replace("\r", " ")
+
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
@@ -282,11 +666,11 @@ class NSEChartApp:
             toolbox=True,
         )
         self.chart.win.style(
-            background_color=BG_COLOR,
-            hover_background_color="#232936",
-            click_background_color="#30384a",
+            background_color=CHROME_BG,
+            hover_background_color="#2a2e39",
+            click_background_color="#363a45",
             active_background_color="#2962ff",
-            muted_background_color="rgba(41, 98, 255, 0.25)",
+            muted_background_color="rgba(41, 98, 255, 0.22)",
             border_color=BORDER_COLOR,
             color=TEXT_COLOR,
             active_color="#ffffff",
@@ -332,6 +716,14 @@ class NSEChartApp:
             align="left",
             toggle=False,
             func=self._on_open_strategy_panel,
+        )
+        self.chart.topbar.button(
+            "backtest_btn",
+            "Backtest",
+            separator=False,
+            align="left",
+            toggle=False,
+            func=self._on_open_backtest_panel,
         )
         self.chart.topbar.button(
             "hide_btn",
@@ -451,6 +843,17 @@ class NSEChartApp:
         self.table.footer[0] = "Scan 5-TF Signals"
         self.table.footer[1] = "Export CSV"
 
+        # Harden Table click handler against stale row IDs (double-click / rapid click during refresh)
+        def _safe_table_handler(r_id: str, c_id: Optional[str] = None) -> None:
+            try:
+                row = self.table.get(int(r_id))
+            except (TypeError, ValueError):
+                row = None
+            if row is not None:
+                self._on_table_row_click(row)
+
+        self.chart.win.handlers[self.table.id] = _safe_table_handler
+
         # 4. Synchronized Oscillator Sub-Pane (left-bottom, 72% x 27%)
         self.osc_chart = self.chart.create_subchart(
             position="left",
@@ -481,8 +884,128 @@ class NSEChartApp:
             get_tag=lambda: f"{self.symbol}__MTF",
         )
 
-        # Install floating Top-Down Strategy Modal
+        # Install floating Top-Down Strategy & Backtest Modals + scrollable topbar ticker menu CSS
         self.chart.run_script(_STRATEGY_MODAL_JS, run_last=True)
+        self.chart.run_script(_BACKTEST_MODAL_JS, run_last=True)
+        self.chart.win.handlers["nse_backtest_action"] = self._on_backtest_action
+        self.chart.run_script(
+            """
+            ;(function() {
+                if (document.getElementById('nse-custom-ui-css')) return;
+                const st = document.createElement('style');
+                st.id = 'nse-custom-ui-css';
+                st.textContent = `
+                    body, html {
+                        background: #131722 !important;
+                        color: #d1d4dc !important;
+                        font-family: -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, "Segoe UI", sans-serif !important;
+                        -webkit-font-smoothing: antialiased;
+                    }
+                    /* TradingView Supercharts Topbar (compact so right price/status never clips) */
+                    .topbar {
+                        background: #1e222d !important;
+                        border-bottom: 1px solid #2a2e39 !important;
+                        min-height: 36px !important;
+                        padding: 0 4px !important;
+                        gap: 1px !important;
+                    }
+                    .topbar-button, .topbar-switcher-item, .topbar-menu-button {
+                        border-radius: 4px !important;
+                        font-size: 11px !important;
+                        font-weight: 500 !important;
+                        padding: 2px 5px !important;
+                        letter-spacing: 0px !important;
+                        transition: background 0.12s ease, color 0.12s ease !important;
+                    }
+                    .topbar-textbox {
+                        font-size: 11px !important;
+                        white-space: nowrap !important;
+                        color: #d1d4dc !important;
+                    }
+                    /* Keep OHLC legend cleanly offset below live price pill and clear of left drawing rail */
+                    .legend {
+                        left: 52px !important;
+                        top: 38px !important;
+                    }
+                    .topbar-button:hover, .topbar-switcher-item:hover {
+                        background: #2a2e39 !important;
+                        color: #ffffff !important;
+                    }
+                    .topbar-menu {
+                        background: #1e222d !important;
+                        max-height: 72vh !important;
+                        overflow-y: auto !important;
+                        border: 1px solid #363a45 !important;
+                        border-radius: 7px !important;
+                        box-shadow: 0 12px 32px rgba(0,0,0,0.72) !important;
+                        min-width: 118px !important;
+                        padding: 4px !important;
+                    }
+                    .topbar-menu::-webkit-scrollbar, ::-webkit-scrollbar { width: 6px; height: 6px; }
+                    .topbar-menu::-webkit-scrollbar-track, ::-webkit-scrollbar-track { background: #131722; }
+                    .topbar-menu::-webkit-scrollbar-thumb, ::-webkit-scrollbar-thumb { background: #363a45; border-radius: 3px; }
+                    .topbar-menu::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:hover { background: #4c525e; }
+
+                    /* TradingView Left Drawing Rail */
+                    .toolbox {
+                        background: rgba(30, 34, 45, 0.94) !important;
+                        border: 1px solid #2a2e39 !important;
+                        border-radius: 8px !important;
+                        padding: 4px 3px !important;
+                        margin: 8px 0 0 6px !important;
+                        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45) !important;
+                        backdrop-filter: blur(6px);
+                        gap: 3px !important;
+                    }
+                    .toolbox-button {
+                        width: 30px !important;
+                        height: 30px !important;
+                        border-radius: 6px !important;
+                        display: flex !important;
+                        align-items: center !important;
+                        justify-content: center !important;
+                        transition: background 0.12s ease, transform 0.1s ease !important;
+                        cursor: pointer !important;
+                    }
+                    .toolbox-button:hover {
+                        background: #2a2e39 !important;
+                    }
+                    .toolbox-button.active-toolbox-button {
+                        background: rgba(41, 98, 255, 0.24) !important;
+                        box-shadow: inset 0 0 0 1px #2962ff !important;
+                    }
+                    .toolbox-button svg {
+                        width: 20px !important;
+                        height: 20px !important;
+                    }
+
+                    /* TradingView Right Watchlist / Screener Table */
+                    table {
+                        border-collapse: collapse !important;
+                        font-variant-numeric: tabular-nums !important;
+                        font-size: 11.5px !important;
+                    }
+                    table tr {
+                        transition: background 0.1s ease !important;
+                        border-bottom: 1px solid rgba(42, 46, 57, 0.45) !important;
+                    }
+                    table tr:hover {
+                        background: #1e222d !important;
+                    }
+                    table th {
+                        background: #1e222d !important;
+                        color: #787b86 !important;
+                        font-weight: 600 !important;
+                        font-size: 10.5px !important;
+                        text-transform: uppercase !important;
+                        letter-spacing: 0.4px !important;
+                    }
+                `;
+                document.head.appendChild(st);
+            })();
+            """,
+            run_last=True,
+        )
 
         # Search-anywhere event (type any NSE ticker on the keyboard + Enter)
         self.chart.events.search += self._on_search
@@ -492,6 +1015,7 @@ class NSEChartApp:
         self.chart.hotkey("alt", "r", lambda _key: self._on_refresh(self.chart))
         self.chart.hotkey("alt", "n", lambda _key: self._on_replay_step(self.chart))
         self.chart.hotkey("alt", "s", lambda _key: self._on_open_strategy_panel(self.chart))
+        self.chart.hotkey("alt", "b", lambda _key: asyncio.create_task(self._on_open_backtest_panel(self.chart)))
         self.chart.hotkey("alt", "0", lambda _key: self._on_reset_chart(self.chart))
         self.chart.hotkey("alt", "h", lambda _key: self._on_toggle_hide_drawings(self.chart))
         self.chart.hotkey("alt", "l", lambda _key: self._on_toggle_chart_type(self.chart))
@@ -561,13 +1085,14 @@ class NSEChartApp:
                 self._clear_overlays()
                 self._clear_oscillator()
                 self.chart.watermark(
-                    f"No data for NSEKE:{self.symbol} ({self.timeframe})", font_size=24
+                    self._safe_js_label(f"No data for NSEKE:{self.symbol} ({self.timeframe})"),
+                    font_size=24,
                 )
                 self._update_status_text(custom=f"NSEKE:{self.symbol} ({self.timeframe}) — no TradingView data")
                 return
 
             self.replay_active = False
-            self.chart.topbar["replay_btn"].set("Replay")
+            self._safe_set_button(self.chart.topbar["replay_btn"], "Replay")
             self.enriched_df = compute_all_indicators(df)
             self._render_active_df(self.enriched_df)
         except Exception as exc:
@@ -582,22 +1107,27 @@ class NSEChartApp:
 
         ohlcv_cols = ["time", "open", "high", "low", "close", "volume"]
         self.chart.set(df[ohlcv_cols])
+        if not getattr(self.chart, "_interval", 0):
+            self.chart._interval = 86400
         self.chart.clear_markers()
 
-        # Analyze market structure on active timeframe
+        # Analyze market structure & compute structural Buy Zone on active timeframe
         tf_analysis = analyze_timeframe_df(df, self.timeframe)
         self._current_strategy_state = tf_analysis.state
+        self._current_buy_plan = compute_buy_plan(tf_analysis)
 
         if self.auto_strategy_lines:
             strat_drawings, strat_markers = generate_strategy_overlay(df, self.timeframe, tf_analysis)
             self._current_strategy_drawings = strat_drawings
+            self._current_strategy_markers = strat_markers
             if strat_markers and not self.drawings.hidden:
                 self.chart.marker_list(strat_markers)
         else:
             self._current_strategy_drawings = []
+            self._current_strategy_markers = []
 
         self.chart.watermark(
-            f"NSEKE : {self.symbol}  •  {self.timeframe}",
+            self._safe_js_label(f"NSEKE : {self.symbol}  •  {self.timeframe}"),
             font_size=34,
             color="rgba(180, 188, 208, 0.14)",
         )
@@ -606,10 +1136,59 @@ class NSEChartApp:
             ohlc=True,
             percent=True,
             lines=True,
-            text=f"NSEKE:{self.symbol} ({self.timeframe}) [{tf_analysis.state}]",
+            text=self._safe_js_label(f"NSEKE:{self.symbol} ({self.timeframe}) [{tf_analysis.state}]"),
             color=TEXT_COLOR,
             font_size=11,
             color_based_on_candle=True,
+        )
+
+        # Render always-visible TradingView-style Ticker + Live Price header pill (clear of left drawing rail)
+        last_c = float(df["close"].iloc[-1])
+        prev_c = float(df["close"].iloc[-2]) if len(df) >= 2 else last_c
+        chg_abs = last_c - prev_c
+        chg_pct = (chg_abs / prev_c * 100.0) if prev_c else 0.0
+        st_color = (
+            "#089981" if tf_analysis.structure == "BULLISH"
+            else ("#f23645" if tf_analysis.structure == "BEARISH" else "#94a3b8")
+        )
+        chg_color = "#089981" if chg_abs >= 0 else "#f23645"
+        hdr_payload = json.dumps({
+            "sym": self.symbol,
+            "tf": self.timeframe,
+            "price": f"KES {last_c:.2f}",
+            "chg": f"{chg_abs:+.2f} ({chg_pct:+.2f}%)",
+            "chgColor": chg_color,
+            "state": tf_analysis.state,
+            "stColor": st_color,
+        })
+        self.chart.run_script(
+            f"""
+            ;(function() {{
+                const h = {self.chart.id};
+                if (!h || !h.div) return;
+                let pill = h.div.querySelector('.nse-live-price-pill');
+                if (!pill) {{
+                    pill = document.createElement('div');
+                    pill.className = 'nse-live-price-pill';
+                    pill.style.cssText = (
+                        'position:absolute;left:52px;top:8px;z-index:1600;pointer-events:none;' +
+                        'display:flex;align-items:center;gap:8px;padding:4px 10px;' +
+                        'background:rgba(19,23,34,0.86);border:1px solid #2a2e39;border-radius:6px;' +
+                        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;' +
+                        'font-variant-numeric:tabular-nums;backdrop-filter:blur(4px);'
+                    );
+                    h.div.appendChild(pill);
+                }}
+                const d = {hdr_payload};
+                pill.innerHTML = (
+                    `<span style="font-weight:700;font-size:13px;color:#f8fafc;">NSEKE:${{d.sym}}</span>` +
+                    `<span style="font-size:11px;color:#787b86;font-weight:600;">${{d.tf}}</span>` +
+                    `<span style="font-weight:700;font-size:14px;color:#ffffff;">${{d.price}}</span>` +
+                    `<span style="font-weight:600;font-size:12px;color:${{d.chgColor}};">${{d.chg}}</span>` +
+                    `<span style="font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.06);color:${{d.stColor}};border:1px solid ${{d.stColor}}55;">${{d.state}}</span>`
+                );
+            }})();
+            """
         )
 
         # Render Candles vs Line chart mode (internal movement view)
@@ -647,6 +1226,8 @@ class NSEChartApp:
                 return
 
             self.mtf_chart.set(df[["time", "open", "high", "low", "close", "volume"]])
+            if not getattr(self.mtf_chart, "_interval", 0):
+                self.mtf_chart._interval = 86400
             self.mtf_chart.clear_markers()
 
             mtf_analysis = analyze_timeframe_df(df, self.mtf_timeframe)
@@ -654,18 +1235,21 @@ class NSEChartApp:
             if self.auto_strategy_lines:
                 mtf_extra, mtf_markers = generate_strategy_overlay(df, self.mtf_timeframe, mtf_analysis)
                 self._current_mtf_strategy_drawings = mtf_extra
+                self._current_mtf_strategy_markers = mtf_markers
                 if mtf_markers and not self.drawings.hidden:
                     self.mtf_chart.marker_list(mtf_markers)
             else:
                 self._current_mtf_strategy_drawings = []
+                self._current_mtf_strategy_markers = []
 
             self._apply_chart_mode(self.mtf_chart, df, is_main=False)
 
-            self.mtf_chart.topbar["mtf_label"].set(
-                f"MTF: {self.symbol} ({self.mtf_timeframe})"
+            self._safe_set_textbox(
+                self.mtf_chart.topbar["mtf_label"],
+                f"MTF: {self.symbol} ({self.mtf_timeframe})",
             )
             self.mtf_chart.watermark(
-                f"{self.symbol} • {self.mtf_timeframe}",
+                self._safe_js_label(f"{self.symbol} • {self.mtf_timeframe}"),
                 font_size=24,
                 color="rgba(180, 188, 208, 0.14)",
             )
@@ -674,7 +1258,7 @@ class NSEChartApp:
                 ohlc=True,
                 percent=True,
                 lines=False,
-                text=f"{self.symbol} ({self.mtf_timeframe}) [{mtf_analysis.state}]",
+                text=self._safe_js_label(f"{self.symbol} ({self.mtf_timeframe}) [{mtf_analysis.state}]"),
                 color=TEXT_COLOR,
                 font_size=10,
                 color_based_on_candle=True,
@@ -711,6 +1295,9 @@ class NSEChartApp:
                 price_label=True,
             )
             line.set(close_df)
+            markers = self._current_strategy_markers if is_main else self._current_mtf_strategy_markers
+            if self.auto_strategy_lines and not self.drawings.hidden and markers:
+                line.marker_list(markers)
             if is_main:
                 self._close_line_main = line
             else:
@@ -842,7 +1429,7 @@ class NSEChartApp:
                 os_line.set(os_df)
                 self._osc_series.extend([rsi_line, ob_line, os_line])
                 latest = sub["RSI 14"].iloc[-1]
-                self.osc_chart.topbar["osc_info"].set(f"RSI(14): {latest:.1f}")
+                self._safe_set_textbox(self.osc_chart.topbar["osc_info"], f"RSI(14): {latest:.1f}")
 
         elif self.osc_mode == "MACD":
             macd_df = series_df(df, "MACD")
@@ -878,8 +1465,9 @@ class NSEChartApp:
                 s_line.set(sig_df)
                 self._osc_series.append(s_line)
             if not macd_df.empty:
-                self.osc_chart.topbar["osc_info"].set(
-                    f"MACD(12,26,9): {macd_df['MACD'].iloc[-1]:.2f}"
+                self._safe_set_textbox(
+                    self.osc_chart.topbar["osc_info"],
+                    f"MACD(12,26,9): {macd_df['MACD'].iloc[-1]:.2f}",
                 )
 
         elif self.osc_mode == "ATR":
@@ -894,28 +1482,41 @@ class NSEChartApp:
                 )
                 atr_line.set(sub)
                 self._osc_series.append(atr_line)
-                self.osc_chart.topbar["osc_info"].set(
-                    f"ATR(14): KES {sub['ATR 14'].iloc[-1]:.2f}"
+                self._safe_set_textbox(
+                    self.osc_chart.topbar["osc_info"],
+                    f"ATR(14): KES {sub['ATR 14'].iloc[-1]:.2f}",
                 )
 
     # ------------------------------------------------------------------
     # Screener / Watchlist table
     # ------------------------------------------------------------------
-    def _populate_screener(self) -> None:
-        self.table.clear()
+    def _highlight_active_screener_row(self) -> None:
+        """Fast O(1) active-row highlight update without re-scanning SQLite or rebuilding rows."""
+        if not self._table_row_ids:
+            return
+        with self.chart.win.bulk_run:
+            for sym, row_id in self._table_row_ids.items():
+                row = self.table.get(row_id)
+                if row is None:
+                    continue
+                bg = "rgba(41, 98, 255, 0.35)" if sym == self.symbol else "transparent"
+                row.background_color("Ticker", bg)
 
+    def _populate_screener(self, force_rescan: bool = True) -> None:
         cached = self.loader.list_cached_symbols("1D")
         ordered: List[str] = []
         for s in self.tickers + cached:
             if s not in ordered:
                 ordered.append(s)
 
-        scanned = {
-            r.symbol: r
-            for r in scan_cached_nse(
-                self.loader, symbols=ordered, timeframe="1D", signal_threshold=5.0
-            )
-        }
+        if force_rescan or self._screener_cache is None:
+            self._screener_cache = {
+                r.symbol: r
+                for r in scan_cached_nse(
+                    self.loader, symbols=ordered, timeframe="1D", signal_threshold=5.0
+                )
+            }
+        scanned = self._screener_cache
 
         # Sort so active BUY/SELL signals (|score| > 5.0) appear first, then other cached tickers, then uncached
         def _sort_key(sym: str):
@@ -927,52 +1528,61 @@ class NSEChartApp:
 
         display_order = sorted(ordered, key=_sort_key)
 
-        for sym in display_order:
-            row_data = scanned.get(sym)
-            if row_data is None:
-                row = self.table.new_row(sym, "--", "--", "--", "CLICK")
-                row._style("color", "Signal", "#64748b")
-                continue
+        # Batch all ~500 table JS operations into a single WebView evaluate_js roundtrip
+        self._table_row_ids.clear()
+        with self.chart.win.bulk_run:
+            self.table.clear()
+            for idx, sym in enumerate(display_order, start=1):
+                row_data = scanned.get(sym)
+                if row_data is None:
+                    row = self.table.new_row(sym, "--", "--", "--", "CLICK", id=idx)
+                    self._table_row_ids[sym] = idx
+                    if sym == self.symbol:
+                        row.background_color("Ticker", "rgba(41, 98, 255, 0.35)")
+                    row._style("color", "Signal", "#64748b")
+                    continue
 
-            chg_str = f"{row_data.chg_1d_pct:+.2f}%"
-            rsi_str = f"{row_data.rsi_14:.0f}" if row_data.rsi_14 is not None else "--"
-            row = self.table.new_row(
-                row_data.symbol,
-                f"{row_data.close:.2f}",
-                chg_str,
-                rsi_str,
-                row_data.signal,
-            )
+                chg_str = f"{row_data.chg_1d_pct:+.2f}%"
+                rsi_str = f"{row_data.rsi_14:.0f}" if row_data.rsi_14 is not None else "--"
+                row = self.table.new_row(
+                    row_data.symbol,
+                    f"{row_data.close:.2f}",
+                    chg_str,
+                    rsi_str,
+                    row_data.signal,
+                    id=idx,
+                )
+                self._table_row_ids[sym] = idx
 
-            if sym == self.symbol:
-                row.background_color("Ticker", "rgba(41, 98, 255, 0.35)")
+                if sym == self.symbol:
+                    row.background_color("Ticker", "rgba(41, 98, 255, 0.35)")
 
-            if row_data.chg_1d_pct > 0:
-                row._style("color", "1D%", UP_COLOR)
-            elif row_data.chg_1d_pct < 0:
-                row._style("color", "1D%", DOWN_COLOR)
+                if row_data.chg_1d_pct > 0:
+                    row._style("color", "1D%", UP_COLOR)
+                elif row_data.chg_1d_pct < 0:
+                    row._style("color", "1D%", DOWN_COLOR)
 
-            if row_data.rsi_14 is not None:
-                if row_data.rsi_14 >= 70:
-                    row._style("color", "RSI", DOWN_COLOR)
-                elif row_data.rsi_14 <= 30:
-                    row._style("color", "RSI", UP_COLOR)
+                if row_data.rsi_14 is not None:
+                    if row_data.rsi_14 >= 70:
+                        row._style("color", "RSI", DOWN_COLOR)
+                    elif row_data.rsi_14 <= 30:
+                        row._style("color", "RSI", UP_COLOR)
 
-            if row_data.signal.startswith("BUY"):
-                row._style("color", "Signal", UP_COLOR)
-                row.background_color("Signal", "rgba(38, 166, 154, 0.18)")
-            elif row_data.signal.startswith("SELL"):
-                row._style("color", "Signal", DOWN_COLOR)
-                row.background_color("Signal", "rgba(239, 83, 80, 0.18)")
-            else:
-                row._style("color", "Signal", "#64748b")
+                if row_data.signal.startswith("BUY"):
+                    row._style("color", "Signal", UP_COLOR)
+                    row.background_color("Signal", "rgba(38, 166, 154, 0.18)")
+                elif row_data.signal.startswith("SELL"):
+                    row._style("color", "Signal", DOWN_COLOR)
+                    row.background_color("Signal", "rgba(239, 83, 80, 0.18)")
+                else:
+                    row._style("color", "Signal", "#64748b")
 
     # ------------------------------------------------------------------
     # Status bar & alerts
     # ------------------------------------------------------------------
     def _update_status_text(self, custom: Optional[str] = None) -> None:
         if custom:
-            self.chart.topbar["status"].set(custom)
+            self._safe_set_textbox(self.chart.topbar["status"], custom)
             return
 
         active_df = (
@@ -983,7 +1593,9 @@ class NSEChartApp:
         n_drawings = self.drawings.count(self.symbol)
 
         if active_df.empty:
-            self.chart.topbar["status"].set(f"{self.symbol} | Drawings: {n_drawings}")
+            self._safe_set_textbox(
+                self.chart.topbar["status"], f"{self.symbol} | Drawings: {n_drawings}"
+            )
             return
 
         last_close = float(active_df["close"].iloc[-1])
@@ -1002,24 +1614,40 @@ class NSEChartApp:
         else:
             mode_part = f"{len(active_df)} bars ({self.last_source})"
 
-        self.chart.topbar["status"].set(
-            f"{price_part} | {mode_part} | Drawings: {n_drawings}{alert_part}"
+        plan = self._current_buy_plan or {}
+        if plan.get("aoi_price") is not None and plan.get("buy_low") is not None:
+            plan_part = f" | AOI Buy: {plan['buy_low']:.2f}-{plan['buy_high']:.2f}"
+        elif plan.get("buy_low") is not None and plan.get("buy_high") is not None:
+            plan_part = f" | Buy: {plan['buy_low']:.2f}-{plan['buy_high']:.2f}"
+        elif plan.get("action") == "WAIT_BEARISH" and plan.get("breakout_trigger") is not None:
+            aoi_p = plan.get("aoi_price")
+            plan_part = f" | AOI Resist {aoi_p:.2f} / Wait >{plan['breakout_trigger']:.2f}" if aoi_p else f" | Wait >{plan['breakout_trigger']:.2f}"
+        else:
+            plan_part = ""
+
+        self._safe_set_textbox(
+            self.chart.topbar["status"],
+            f"{price_part}{plan_part} | {mode_part} | Drawings: {n_drawings}{alert_part}",
         )
 
     # ------------------------------------------------------------------
     # Event handlers
     # ------------------------------------------------------------------
     def _switch_symbol(self, new_symbol: str) -> None:
-        sym = new_symbol.strip().upper()
+        sym = re.sub(r"[^A-Z0-9._:-]", "", str(new_symbol or "").strip().upper())
         if not sym:
             return
         if ":" in sym:
             sym = sym.split(":", 1)[1].strip()
+        if not sym:
+            return
 
         self.symbol = sym
+        added_new = False
         if sym not in self.tickers:
             self.tickers.insert(0, sym)
             self.chart.topbar["symbol"].update_items(*self.tickers)
+            added_new = True
 
         self._set_menu_ui(self.chart.topbar["symbol"], sym)
         self._load_main_chart(force_refresh=False)
@@ -1029,8 +1657,14 @@ class NSEChartApp:
             self.mtf_df = pd.DataFrame()
             self.mtf_chart.set(pd.DataFrame())
             self.mtf_chart.clear_markers()
-            self.mtf_chart.watermark(f"{sym} (No TradingView data)", font_size=18)
-        self._populate_screener()
+            self.mtf_chart.watermark(
+                self._safe_js_label(f"{sym} (No TradingView data)"), font_size=18
+            )
+        # Fast highlight update on normal switches; only rescan screener when new/live data fetched
+        if added_new or self.last_source == "live" or not self._table_row_ids:
+            self._populate_screener(force_rescan=True)
+        else:
+            self._highlight_active_screener_row()
 
     def _on_symbol_change(self, chart: Chart) -> None:
         self._switch_symbol(chart.topbar["symbol"].value)
@@ -1091,6 +1725,10 @@ class NSEChartApp:
         if self.drawings.hidden:
             self.chart.clear_markers()
             self.mtf_chart.clear_markers()
+            if self._close_line_main is not None:
+                self._close_line_main.clear_markers()
+            if self._close_line_mtf is not None:
+                self._close_line_mtf.clear_markers()
             self.drawings.apply_to_chart(self.chart, self.symbol)
             self.drawings.apply_to_chart(self.mtf_chart, f"{self.symbol}__MTF")
         else:
@@ -1136,9 +1774,11 @@ class NSEChartApp:
         self._load_mtf_chart(force_refresh=False)
 
     def _on_open_strategy_panel(self, _chart: Chart) -> None:
-        self._update_status_text(custom=f"Analyzing 5-TF top-down structure for {self.symbol}...")
+        self._update_status_text(custom=f"Syncing stale TFs & analyzing 5-TF structure for {self.symbol}...")
         self._set_spinner(self.chart, True)
         try:
+            # Auto-refresh any stale timeframes for this ticker before scoring 5-TF structure
+            self.loader.refresh_all_timeframes(self.symbol, only_stale=True, pause_sec=0.1)
             report, _ = run_top_down_analysis(self.loader, self.symbol)
             payload = json.dumps(report)
             self.chart.run_script(
@@ -1153,6 +1793,58 @@ class NSEChartApp:
         finally:
             self._set_spinner(self.chart, False)
         self._update_status_text()
+
+    async def _on_open_backtest_panel(self, _chart: Chart) -> None:
+        sym = self.symbol
+        self._update_status_text(custom=f"Running historical backtest for {sym}...")
+        self._set_spinner(self.chart, True)
+        self.chart.run_script(
+            f";if (window.__nseBacktestModal) window.__nseBacktestModal.showLoading({json.dumps(f'Backtesting NSEKE:{sym} (4-TF 1W+1D+4H+2H + AOI, 2H entry)...')});"
+        )
+        try:
+            res = await asyncio.to_thread(run_backtest, self.loader, sym)
+            if self.chart.is_alive:
+                payload = json.dumps(res)
+                self.chart.run_script(
+                    f";if (window.__nseBacktestModal) window.__nseBacktestModal.showResult({payload});"
+                )
+        except Exception as exc:
+            logger.exception("Backtest failed for %s: %s", sym, exc)
+            self._update_status_text(custom=f"Backtest error: {exc}")
+            return
+        finally:
+            if self.chart.is_alive:
+                self._set_spinner(self.chart, False)
+        self._update_status_text()
+
+    async def _on_backtest_action(self, action: str = "") -> None:
+        act = str(action or "").strip()
+        if not act:
+            return
+        self._set_spinner(self.chart, True)
+        try:
+            if act == "benchmark":
+                self._update_status_text(custom="Benchmarking Top 12 NSE tickers...")
+                bench = await asyncio.to_thread(backtest_watchlist, self.loader)
+                if self.chart.is_alive:
+                    self.chart.run_script(
+                        f";if (window.__nseBacktestModal) window.__nseBacktestModal.showBenchmark({json.dumps(bench)});"
+                    )
+            elif act.startswith("ticker:"):
+                sym = act.split(":", 1)[1].strip().upper()
+                self._update_status_text(custom=f"Running historical backtest for {sym}...")
+                res = await asyncio.to_thread(run_backtest, self.loader, sym)
+                if self.chart.is_alive:
+                    self.chart.run_script(
+                        f";if (window.__nseBacktestModal) window.__nseBacktestModal.showResult({json.dumps(res)});"
+                    )
+        except Exception as exc:
+            logger.exception("Backtest modal action %r failed: %s", act, exc)
+            self._update_status_text(custom=f"Backtest error: {exc}")
+        finally:
+            if self.chart.is_alive:
+                self._set_spinner(self.chart, False)
+                self._update_status_text()
 
     def _on_toggle_ema(self, chart: Chart) -> None:
         self.show_ema = not self.show_ema
@@ -1199,9 +1891,12 @@ class NSEChartApp:
             self._update_status_text()
 
     def _on_refresh(self, _chart: Chart) -> None:
-        self._update_status_text(custom=f"Refreshing NSEKE:{self.symbol} (~2500 bars)...")
+        self._update_status_text(custom=f"Refreshing all 5 TFs for NSEKE:{self.symbol}...")
         self._load_main_chart(force_refresh=True)
         self._load_mtf_chart(force_refresh=True)
+        # Keep the remaining timeframes for this ticker in lockstep too
+        other_tfs = [tf for tf in TIMEFRAMES if tf not in (self.timeframe, self.mtf_timeframe)]
+        self.loader.refresh_all_timeframes(self.symbol, only_stale=True, timeframes=other_tfs, pause_sec=0.1)
         self._populate_screener()
 
     def _on_clear_drawings(self, _chart: Chart) -> None:
@@ -1233,28 +1928,39 @@ class NSEChartApp:
 
     async def _live_poll_loop(self) -> None:
         """Background non-blocking live poll loop (updates active ticker every 60s when Live: ON)."""
-        while self.chart.is_alive:
-            await asyncio.sleep(self.live_interval_sec)
-            if not self.live_enabled or self.replay_active or self._scanning_active:
-                continue
-            try:
-                sym, tf = self.symbol, self.timeframe
-                df = await asyncio.to_thread(self.loader.refresh, sym, tf, 60, True)
-                if df is not None and not df.empty and sym == self.symbol and tf == self.timeframe:
-                    self.full_df = df
-                    self.last_source = f"live {datetime.now().strftime('%H:%M')}"
-                    self.enriched_df = compute_all_indicators(df)
-                    self._render_active_df(self.enriched_df)
-                    self._populate_screener()
-            except Exception as exc:
-                logger.warning("Live poll failed for %s (%s): %s", self.symbol, self.timeframe, exc)
+        try:
+            while self.chart.is_alive:
+                await asyncio.sleep(self.live_interval_sec)
+                if not self.chart.is_alive or not self.live_enabled or self.replay_active or self._scanning_active:
+                    continue
+                try:
+                    sym, tf = self.symbol, self.timeframe
+                    df = await asyncio.to_thread(self.loader.refresh, sym, tf, 60, True)
+                    if (
+                        self.chart.is_alive
+                        and df is not None
+                        and not df.empty
+                        and sym == self.symbol
+                        and tf == self.timeframe
+                    ):
+                        self.full_df = df
+                        self.last_source = f"live {datetime.now().strftime('%H:%M')}"
+                        self.enriched_df = compute_all_indicators(df)
+                        self._render_active_df(self.enriched_df)
+                        self._populate_screener(force_rescan=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Live poll failed for %s (%s): %s", self.symbol, self.timeframe, exc)
+        except asyncio.CancelledError:
+            return
 
     def _on_table_footer_click(self, _table, box_id: int) -> None:
         if box_id == 0:
             if self._scanning_active:
                 self._update_status_text(custom="Scan already running in background...")
                 return
-            asyncio.create_task(self._scan_watchlist_async())
+            self._scan_task = asyncio.create_task(self._scan_watchlist_async())
         elif box_id == 1:
             if not self.enriched_df.empty:
                 out_path = self.loader.export_csv(
@@ -1274,38 +1980,122 @@ class NSEChartApp:
                 self._update_status_text(
                     custom=f"Scanning ({idx}/{len(scan_list)}): {sym}..."
                 )
+                fetched_any = False
                 for tf in TIMEFRAMES:
+                    if not self.chart.is_alive:
+                        return
                     if self.loader.get_sync_info(sym, tf) is None:
                         await asyncio.to_thread(
                             self.loader.get_ohlcv, sym, tf, DEFAULT_FETCH_BARS, False
                         )
+                        fetched_any = True
                         await asyncio.sleep(0.15)
-                self._populate_screener()
+                if fetched_any:
+                    self._populate_screener(force_rescan=True)
+            self._populate_screener(force_rescan=True)
+        except asyncio.CancelledError:
+            return
         except Exception as exc:
             logger.warning("Background scan error: %s", exc)
         finally:
             self._scanning_active = False
-            self._set_spinner(self.chart, False)
-            self._update_status_text()
+            if self.chart.is_alive:
+                self._set_spinner(self.chart, False)
+                self._update_status_text()
 
     # ------------------------------------------------------------------
-    # Launch
+    # Launch (hardened async event loop — never crashes on callback errors)
     # ------------------------------------------------------------------
+    async def _safe_show_async(self) -> None:
+        """
+        Resilient replacement for `Chart.show_async()`:
+        - Shows the window FIRST so WebView2 renders immediately (no giant 1.5 MB initial eval)
+        - Loads initial chart + MTF + batched screener cleanly right after load
+        - Catches and logs any event parsing or callback exception instead of killing the app
+        """
+        self.chart.show(block=False)
+
+        # Load initial data right after window is live so JS enhancers are already installed
+        try:
+            self._load_main_chart(force_refresh=False)
+            self._load_mtf_chart(force_refresh=False)
+            self._populate_screener(force_rescan=True)
+        except Exception as exc:
+            logger.exception("Initial chart load error: %s", exc)
+            self._update_status_text(custom=f"Startup warning: {exc}")
+
+        emit_q = Chart.WV.emit_queue
+        while self.chart.is_alive:
+            while emit_q.empty() and self.chart.is_alive:
+                if not Chart.WV.wv_process.is_alive():
+                    self.chart.is_alive = False
+                    return
+                await asyncio.sleep(0.05)
+
+            if not self.chart.is_alive:
+                return
+
+            try:
+                response = emit_q.get_nowait()
+            except Exception:
+                continue
+
+            if response == "exit":
+                Chart.WV.exit()
+                self.chart.is_alive = False
+                return
+
+            try:
+                if not isinstance(response, str) or "_~_" not in response:
+                    logger.warning("Ignoring malformed WebView event: %r", response)
+                    continue
+                name, raw_args = response.split("_~_", 1)
+                func = self.chart.win.handlers.get(name)
+                if func is None:
+                    logger.warning("No handler registered for event %r", name)
+                    continue
+                # Preserve JSON payloads intact for drawing saves (don't split on ';;;' inside JSON)
+                if name.startswith("save_drawings"):
+                    args = [raw_args]
+                else:
+                    args = raw_args.split(";;;")
+                if asyncio.iscoroutinefunction(func):
+                    await func(*args)
+                else:
+                    func(*args)
+            except Exception as exc:
+                logger.exception("Recovered from UI callback error (%r): %s", response[:120] if isinstance(response, str) else response, exc)
+                try:
+                    self._update_status_text(custom=f"Recovered from error: {type(exc).__name__}")
+                except Exception:
+                    pass
+
     async def _run_async(self) -> None:
         poll_task = asyncio.create_task(self._live_poll_loop())
         try:
-            await self.chart.show_async()
+            await self._safe_show_async()
         finally:
-            poll_task.cancel()
+            self.chart.is_alive = False
+            tasks = [poll_task]
+            if self._scan_task is not None and not self._scan_task.done():
+                tasks.append(self._scan_task)
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                Chart.WV.exit()
+            except Exception:
+                pass
 
     def run(self) -> None:
-        self._load_main_chart(force_refresh=False)
-        self._load_mtf_chart(force_refresh=False)
-        self._populate_screener()
         asyncio.run(self._run_async())
 
 
 def main() -> None:
+    mp.freeze_support()
+    log_path = setup_crash_logging("nse_chart_app")
+    install_safe_webview()
+
     initial_ticker = DEFAULT_TICKER
     if len(sys.argv) >= 2:
         arg = sys.argv[1].strip()
@@ -1313,8 +2103,19 @@ def main() -> None:
             initial_ticker = sys.argv[2].strip().upper()
         elif not arg.startswith("-"):
             initial_ticker = arg.upper()
-    app = NSEChartApp(initial_symbol=initial_ticker)
-    app.run()
+    try:
+        app = NSEChartApp(initial_symbol=initial_ticker)
+        app.run()
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        logger.exception("Fatal error in NSE Pro Charting Terminal: %s", exc)
+        show_error_dialog(
+            "NSE Pro Charting Terminal — Startup Error",
+            f"The charting terminal encountered an unexpected error:\n\n{exc}\n\n"
+            f"Details have been saved to:\n{log_path}",
+        )
+        raise
 
 
 if __name__ == "__main__":

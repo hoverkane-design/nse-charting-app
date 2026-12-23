@@ -40,19 +40,176 @@ _TV_DRAWING_ENHANCER_JS = r"""
     handler.__nseTVEditorInstalled = true;
 
     const COLORS = [
-        '#2962ff', '#26a69a', '#ef5350', '#f59e0b',
-        '#a855f7', '#38bdf8', '#facc15', '#ec4899',
-        '#22c55e', '#f97316', '#e2e8f0', '#94a3b8'
+        '#2962ff', '#089981', '#f23645', '#f59e0b',
+        '#ab47bc', '#26c6da', '#ffeb3b', '#ec407a',
+        '#4caf50', '#ff9800', '#e2e8f0', '#787b86'
     ];
     const STYLES = [
-        { label: 'Solid', val: 0 },
-        { label: 'Dotted', val: 1 },
-        { label: 'Dashed', val: 2 },
-        { label: 'L-Dash', val: 3 }
+        { label: 'Solid', short: '━━', val: 0 },
+        { label: 'Dotted', short: '···', val: 1 },
+        { label: 'Dashed', short: '---', val: 2 },
+        { label: 'L-Dash', short: '– –', val: 3 }
     ];
 
+    // Remember user's preferred TradingView drawing defaults (replaces ugly 4px library default!)
+    const PREF_KEY = 'nse_tv_draw_prefs_v1';
+    let userPrefs = { lineColor: '#2962ff', width: 2, lineStyle: 0 };
+    try {
+        const saved = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
+        if (saved && saved.lineColor) userPrefs = Object.assign(userPrefs, saved);
+    } catch (e) {}
+
+    function savePrefs(patch) {
+        if (patch.lineColor) userPrefs.lineColor = patch.lineColor;
+        if (patch.width != null) userPrefs.width = Number(patch.width);
+        if (patch.lineStyle != null) userPrefs.lineStyle = Number(patch.lineStyle);
+        try { localStorage.setItem(PREF_KEY, JSON.stringify(userPrefs)); } catch (e) {}
+    }
+
+    function hexToRgba(hex, alpha) {
+        const h = String(hex || '#2962ff').replace('#', '');
+        if (h.length !== 6) return `rgba(41, 98, 255, ${alpha})`;
+        const r = parseInt(h.slice(0, 2), 16);
+        const g = parseInt(h.slice(2, 4), 16);
+        const b = parseInt(h.slice(4, 6), 16);
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    function getCleanDrawOpts(drawType) {
+        const base = {
+            lineColor: userPrefs.lineColor || '#2962ff',
+            width: Math.max(1, Math.min(5, Number(userPrefs.width || 2))),
+            lineStyle: Number(userPrefs.lineStyle || 0),
+        };
+        if (drawType === 'Box') {
+            base.width = Math.min(base.width, 2);
+            base.fillColor = hexToRgba(base.lineColor, 0.14);
+        }
+        return base;
+    }
+
     // ------------------------------------------------------------------
-    // 1. Live Label Overlay Layer (renders `options.text` on the chart)
+    // 0. Style Left ToolBox Rail + Add Tooltips + OHLC Magnet Mode (M)
+    // ------------------------------------------------------------------
+    let magnetOn = true; // Weak OHLC Magnet ON by default (snaps within 18px of candle O/H/L/C)
+
+    try {
+        const tbDiv = handler.toolBox.div;
+        if (tbDiv) {
+            const toolTips = [
+                'Trend Line (Alt+T)',
+                'Horizontal Line (Alt+H)',
+                'Ray Line (Alt+R)',
+                'Supply / Demand Zone Box (Alt+B)',
+                'Vertical Line (Alt+V)'
+            ];
+            const btns = tbDiv.querySelectorAll('.toolbox-button');
+            btns.forEach((b, idx) => {
+                if (toolTips[idx]) b.title = toolTips[idx];
+            });
+
+            // Divider + TradingView Magnet Snap toggle button on the left rail
+            const sep = document.createElement('div');
+            sep.style.cssText = 'width:22px;height:1px;background:#2a2e39;margin:4px auto;';
+            tbDiv.appendChild(sep);
+
+            const magBtn = document.createElement('div');
+            magBtn.className = 'toolbox-button nse-magnet-btn';
+            magBtn.title = 'Weak Magnet Mode (M) — Snap lines to candle OHLC';
+            magBtn.innerHTML = (
+                '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                '<path d="M6 15v-5a6 6 0 1 1 12 0v5"/>' +
+                '<path d="M6 15v3a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-3"/>' +
+                '<path d="M14 15v3a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-3"/>' +
+                '<line x1="6" y1="14" x2="10" y2="14"/><line x1="14" y1="14" x2="18" y2="14"/>' +
+                '</svg>'
+            );
+            function syncMagBtn() {
+                magBtn.style.color = magnetOn ? '#2962ff' : '#787b86';
+                magBtn.style.background = magnetOn ? 'rgba(41, 98, 255, 0.16)' : 'transparent';
+                magBtn.title = magnetOn
+                    ? 'Magnet Mode: ON (M) — Snapping to candle OHLC'
+                    : 'Magnet Mode: OFF (M) — Freehand drawing';
+            }
+            syncMagBtn();
+            magBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                magnetOn = !magnetOn;
+                syncMagBtn();
+            });
+            tbDiv.appendChild(magBtn);
+            handler.__nseToggleMagnet = () => { magnetOn = !magnetOn; syncMagBtn(); };
+        }
+    } catch (e) {}
+
+    // OHLC Weak-Magnet Snapper (like TradingView's Weak Magnet)
+    function snapParamToOHLC(param) {
+        if (!magnetOn || !param || !param.point || !handler.series) return param;
+        try {
+            const sd = param.seriesData ? param.seriesData.get(handler.series) : null;
+            if (!sd || sd.high == null || sd.low == null) return param;
+            const candidates = [sd.high, sd.low, sd.close, sd.open].filter(v => v != null && isFinite(v));
+            let bestY = null;
+            let bestDist = 18; // 18px magnetic capture radius (weak magnet — freehand outside 18px)
+            for (const px of candidates) {
+                const y = handler.series.priceToCoordinate(px);
+                if (y == null) continue;
+                const d = Math.abs(y - param.point.y);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestY = y;
+                }
+            }
+            if (bestY != null) {
+                return Object.assign({}, param, {
+                    point: { x: param.point.x, y: bestY }
+                });
+            }
+        } catch (e) {}
+        return param;
+    }
+
+    // Patch DrawingTool so new drawings get crisp 2px TradingView strokes + Magnet snap + Floating Bar
+    try {
+        const dt = handler.toolBox._drawingTool;
+        if (dt && !dt.__nsePatched) {
+            dt.__nsePatched = true;
+            const origClick = dt._onClick.bind(dt);
+            const origMove = dt._onMouseMove.bind(dt);
+
+            dt._onClick = function(param) {
+                const wasDrawing = dt._isDrawing;
+                const hadActive = !!dt._activeDrawing;
+                const snapped = wasDrawing ? snapParamToOHLC(param) : param;
+                origClick(snapped);
+
+                // First click: immediately replace ugly 4px library default with crisp TradingView style
+                if (wasDrawing && !hadActive && dt._activeDrawing) {
+                    try {
+                        dt._activeDrawing.applyOptions(getCleanDrawOpts(dt._activeDrawing._type));
+                    } catch (e) {}
+                }
+                // Second click (or HorizontalLine single click): finished drawing -> select & show floating bar
+                if (wasDrawing && !dt._isDrawing && dt.drawings.length > 0) {
+                    const newest = dt.drawings[dt.drawings.length - 1];
+                    try {
+                        newest.applyOptions(getCleanDrawOpts(newest._type));
+                        handler.toolBox.saveDrawings();
+                        selectDrawing(newest);
+                    } catch (e) {}
+                }
+            };
+
+            dt._onMouseMove = function(param) {
+                const snapped = (dt._isDrawing && dt._activeDrawing) ? snapParamToOHLC(param) : param;
+                origMove(snapped);
+            };
+        }
+    } catch (e) {}
+
+    // ------------------------------------------------------------------
+    // 1. Sleek Non-Overlapping On-Chart Label Overlay
     // ------------------------------------------------------------------
     const labelLayer = document.createElement('div');
     labelLayer.style.cssText = (
@@ -70,25 +227,31 @@ _TV_DRAWING_ENHANCER_JS = r"""
         return { x, y };
     }
 
+    let lastLabelSig = '';
+    let rafPending = false;
+
     function renderLabels() {
+        rafPending = false;
         try {
             const drawings = handler.toolBox?._drawingTool?.drawings || [];
-            labelLayer.innerHTML = '';
             const w = handler.div.clientWidth || 600;
             const h = handler.div.clientHeight || 400;
+            const items = [];
 
             for (const d of drawings) {
                 const txt = (d._options && d._options.text) ? String(d._options.text).trim() : '';
                 if (!txt) continue;
 
-                let x = null, y = null;
+                const isStrat = !!(d._options && d._options.strategy);
+                let x = null, y = null, alignRight = false;
                 if (d._type === 'HorizontalLine') {
                     const p = pointToXY(d.points[0]);
                     y = p.y;
-                    x = 58; // Clear of left toolbox icons
+                    x = Math.max(64, w - 92); // Clean right-aligned TradingView pill near price axis!
+                    alignRight = true;
                 } else if (d._type === 'RayLine') {
                     const p = pointToXY(d.points[0]);
-                    x = p.x != null ? Math.max(58, p.x + 8) : 58;
+                    x = p.x != null ? Math.max(54, p.x + 8) : 54;
                     y = p.y;
                 } else if (d._type === 'VerticalLine') {
                     const p = pointToXY(d.points[0]);
@@ -99,55 +262,81 @@ _TV_DRAWING_ENHANCER_JS = r"""
                     const p2 = pointToXY(d.points[1]);
                     if (p1.x != null && p2.x != null && p1.y != null && p2.y != null) {
                         x = (p1.x + p2.x) / 2;
-                        y = (p1.y + p2.y) / 2 - 14;
+                        y = (p1.y + p2.y) / 2 - 12;
                     }
                 } else if (d._type === 'Box') {
                     const p1 = pointToXY(d.points[0]);
                     const p2 = pointToXY(d.points[1]);
                     if (p1.x != null && p2.x != null && p1.y != null && p2.y != null) {
-                        x = Math.min(p1.x, p2.x) + 6;
+                        x = Math.min(p1.x, p2.x) + 8;
                         y = Math.min(p1.y, p2.y) + 6;
                     }
                 }
 
                 if (x == null || y == null || isNaN(x) || isNaN(y)) continue;
-                if (x < -40 || x > w + 40 || y < -20 || y > h + 20) continue;
+                if (x < -40 || x > w + 40 || y < -16 || y > h + 16) continue;
 
-                const badge = document.createElement('div');
                 const borderCol = d._options.lineColor || '#2962ff';
-                badge.textContent = txt;
-                badge.style.cssText = (
-                    `position:absolute;left:${Math.round(x)}px;top:${Math.round(y - 10)}px;` +
-                    `background:rgba(13,17,23,0.88);color:#f1f5f9;font-size:11px;font-weight:600;` +
-                    `padding:2px 6px;border-radius:4px;border-left:3px solid ${borderCol};` +
-                    `white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,0.45);`
-                );
-                labelLayer.appendChild(badge);
+                items.push({ txt, rx: Math.round(x), ry: Math.round(y - 10), borderCol, alignRight, isStrat });
             }
+
+            // De-overlap right-aligned horizontal labels vertically
+            const rightItems = items.filter(it => it.alignRight).sort((a, b) => a.ry - b.ry);
+            for (let i = 1; i < rightItems.length; i++) {
+                if (rightItems[i].ry - rightItems[i - 1].ry < 19) {
+                    rightItems[i].ry = rightItems[i - 1].ry + 19;
+                }
+            }
+
+            const sig = items.map(it => `${it.txt}|${it.rx}|${it.ry}|${it.borderCol}|${it.alignRight}`).join(';');
+            if (sig === lastLabelSig) return;
+            lastLabelSig = sig;
+
+            labelLayer.innerHTML = '';
+            if (items.length === 0) return;
+
+            const frag = document.createDocumentFragment();
+            for (const it of items) {
+                const badge = document.createElement('div');
+                badge.textContent = it.txt;
+                const posCss = it.alignRight
+                    ? `right:72px;top:${it.ry}px;`
+                    : `left:${it.rx}px;top:${it.ry}px;`;
+                const bg = it.isStrat ? 'rgba(19, 23, 34, 0.78)' : 'rgba(30, 34, 45, 0.92)';
+                badge.style.cssText = (
+                    `position:absolute;${posCss}` +
+                    `background:${bg};color:#d1d4dc;font-size:10.5px;font-weight:600;` +
+                    `padding:2px 7px;border-radius:4px;border-left:2.5px solid ${it.borderCol};` +
+                    `border-top:1px solid rgba(255,255,255,0.06);border-right:1px solid rgba(255,255,255,0.06);border-bottom:1px solid rgba(255,255,255,0.06);` +
+                    `white-space:nowrap;backdrop-filter:blur(4px);letter-spacing:0.15px;`
+                );
+                frag.appendChild(badge);
+            }
+            labelLayer.appendChild(frag);
         } catch (e) {}
     }
 
-    // Re-render labels on zoom/pan/crosshair/resize
-    handler.chart.timeScale().subscribeVisibleLogicalRangeChange(renderLabels);
-    handler.chart.subscribeCrosshairMove(renderLabels);
-    window.addEventListener('resize', renderLabels);
-    handler.__nseRenderLabels = renderLabels;
+    function scheduleRenderLabels() {
+        if (rafPending) return;
+        rafPending = true;
+        requestAnimationFrame(renderLabels);
+    }
 
-    // Periodic lightweight sync for initial load / y-axis autoscale changes
-    setInterval(renderLabels, 350);
+    handler.chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleRenderLabels);
+    window.addEventListener('resize', scheduleRenderLabels);
+    handler.__nseRenderLabels = function() { lastLabelSig = ''; scheduleRenderLabels(); };
+    setInterval(scheduleRenderLabels, 1500);
 
     // ------------------------------------------------------------------
     // 2. Hit-testing helper to find the hovered / clicked drawing
     // ------------------------------------------------------------------
     function findTargetDrawing(clientX, clientY) {
         const drawings = handler.toolBox?._drawingTool?.drawings || [];
-        // First check drawings in HOVERING state (_state === 1)
         for (let i = drawings.length - 1; i >= 0; i--) {
             if (drawings[i]._state === 1 || drawings[i]._hovered) {
                 return drawings[i];
             }
         }
-        // Fallback geometric hit-test against chart container coordinates
         const rect = handler.div.getBoundingClientRect();
         const pt = { x: clientX - rect.left, y: clientY - rect.top };
         for (let i = drawings.length - 1; i >= 0; i--) {
@@ -159,20 +348,6 @@ _TV_DRAWING_ENHANCER_JS = r"""
         }
         return null;
     }
-
-    // ------------------------------------------------------------------
-    // 3. TradingView-style Properties Modal (Name, Color, Thickness, Style)
-    // ------------------------------------------------------------------
-    const modal = document.createElement('div');
-    modal.style.cssText = (
-        'position:fixed;display:none;z-index:20000;width:270px;' +
-        'background:#161b26;border:1px solid #334155;border-radius:8px;' +
-        'box-shadow:0 12px 32px rgba(0,0,0,0.65);padding:12px;color:#e2e8f0;' +
-        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:12px;'
-    );
-    document.body.appendChild(modal);
-
-    let activeDrawing = null;
 
     function rgbToHex(col) {
         if (!col) return '#2962ff';
@@ -187,6 +362,171 @@ _TV_DRAWING_ENHANCER_JS = r"""
         return '#' + [m[0], m[1], m[2]].map(v => Number(v).toString(16).padStart(2, '0')).join('');
     }
 
+    // ------------------------------------------------------------------
+    // 3. TradingView-Style Floating Quick-Style Toolbar (on click/draw)
+    // ------------------------------------------------------------------
+    const floatBar = document.createElement('div');
+    floatBar.style.cssText = (
+        'position:absolute;top:10px;left:50%;transform:translateX(-50%);display:none;z-index:16000;' +
+        'background:rgba(30,34,45,0.96);border:1px solid #363a45;border-radius:8px;' +
+        'box-shadow:0 8px 24px rgba(0,0,0,0.55);padding:4px 8px;gap:6px;align-items:center;' +
+        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:11px;color:#d1d4dc;' +
+        'backdrop-filter:blur(8px);user-select:none;'
+    );
+    handler.div.appendChild(floatBar);
+
+    let selectedDrawing = null;
+
+    function applyToDrawing(drawing, patch, rememberPref = true) {
+        if (!drawing) return;
+        if (drawing._options && drawing._options.strategy) {
+            delete drawing._options.strategy;
+        }
+        if (drawing._type === 'Box' && patch.lineColor && !patch.fillColor) {
+            patch = Object.assign({}, patch, { fillColor: hexToRgba(patch.lineColor, 0.14) });
+        }
+        drawing.applyOptions(patch);
+        if (rememberPref) savePrefs(patch);
+        renderLabels();
+        handler.toolBox.saveDrawings();
+    }
+
+    function hideFloatBar() {
+        floatBar.style.display = 'none';
+        selectedDrawing = null;
+    }
+
+    function renderFloatBar() {
+        if (!selectedDrawing) {
+            floatBar.style.display = 'none';
+            return;
+        }
+        const d = selectedDrawing;
+        const opts = d._options || {};
+        const curColor = rgbToHex(opts.lineColor || '#2962ff');
+        const curWidth = Number(opts.width || 2);
+        const curStyle = Number(opts.lineStyle || 0);
+
+        floatBar.innerHTML = '';
+        floatBar.style.display = 'flex';
+
+        // Type badge
+        const tag = document.createElement('span');
+        tag.textContent = d._type.replace('Line', '');
+        tag.style.cssText = 'color:#787b86;font-weight:600;font-size:10px;text-transform:uppercase;padding-right:4px;border-right:1px solid #2a2e39;';
+        floatBar.appendChild(tag);
+
+        // Color swatches (compact TradingView row)
+        const swWrap = document.createElement('div');
+        swWrap.style.cssText = 'display:flex;gap:3px;align-items:center;padding-right:4px;border-right:1px solid #2a2e39;';
+        ['#2962ff', '#089981', '#f23645', '#f59e0b', '#ab47bc', '#26c6da', '#e2e8f0'].forEach(c => {
+            const dot = document.createElement('button');
+            dot.title = c;
+            const active = c.toLowerCase() === curColor.toLowerCase();
+            dot.style.cssText = (
+                `width:14px;height:14px;border-radius:50%;cursor:pointer;background:${c};padding:0;` +
+                `border:${active ? '2px solid #ffffff' : '1px solid rgba(255,255,255,0.18)'};`
+            );
+            dot.onclick = (ev) => {
+                ev.stopPropagation();
+                applyToDrawing(d, { lineColor: c });
+                renderFloatBar();
+            };
+            swWrap.appendChild(dot);
+        });
+        floatBar.appendChild(swWrap);
+
+        // Width quick buttons (1-4px)
+        const wWrap = document.createElement('div');
+        wWrap.style.cssText = 'display:flex;gap:2px;padding-right:4px;border-right:1px solid #2a2e39;';
+        [1, 2, 3, 4].forEach(w => {
+            const b = document.createElement('button');
+            b.textContent = w + 'px';
+            const active = w === curWidth;
+            b.style.cssText = (
+                `padding:2px 5px;border-radius:4px;cursor:pointer;font-size:10.5px;font-weight:600;border:none;` +
+                `background:${active ? '#2962ff' : 'transparent'};color:${active ? '#fff' : '#b2b5be'};`
+            );
+            b.onclick = (ev) => {
+                ev.stopPropagation();
+                applyToDrawing(d, { width: w });
+                renderFloatBar();
+            };
+            wWrap.appendChild(b);
+        });
+        floatBar.appendChild(wWrap);
+
+        // Line style quick buttons
+        const sWrap = document.createElement('div');
+        sWrap.style.cssText = 'display:flex;gap:2px;padding-right:4px;border-right:1px solid #2a2e39;';
+        STYLES.slice(0, 3).forEach(st => {
+            const b = document.createElement('button');
+            b.textContent = st.short;
+            b.title = st.label;
+            const active = st.val === curStyle;
+            b.style.cssText = (
+                `padding:2px 6px;border-radius:4px;cursor:pointer;font-size:10.5px;font-weight:700;border:none;` +
+                `background:${active ? '#2962ff' : 'transparent'};color:${active ? '#fff' : '#b2b5be'};`
+            );
+            b.onclick = (ev) => {
+                ev.stopPropagation();
+                applyToDrawing(d, { lineStyle: st.val });
+                renderFloatBar();
+            };
+            sWrap.appendChild(b);
+        });
+        floatBar.appendChild(sWrap);
+
+        // Settings / Label button
+        const cfgBtn = document.createElement('button');
+        cfgBtn.textContent = 'Aa';
+        cfgBtn.title = 'Edit Label & All Properties';
+        cfgBtn.style.cssText = 'padding:2px 7px;border-radius:4px;cursor:pointer;border:none;background:transparent;color:#d1d4dc;font-weight:700;';
+        cfgBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            const r = floatBar.getBoundingClientRect();
+            openModal(d, r.left, r.bottom + 6);
+        };
+        floatBar.appendChild(cfgBtn);
+
+        // Delete button
+        const delBtn = document.createElement('button');
+        delBtn.textContent = '🗑';
+        delBtn.title = 'Delete Drawing (Del)';
+        delBtn.style.cssText = 'padding:2px 6px;border-radius:4px;cursor:pointer;border:none;background:transparent;color:#f23645;font-size:12px;';
+        delBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            handler.toolBox._drawingTool.delete(d);
+            hideFloatBar();
+            renderLabels();
+            handler.toolBox.saveDrawings();
+        };
+        floatBar.appendChild(delBtn);
+    }
+
+    function selectDrawing(drawing) {
+        if (!drawing) {
+            hideFloatBar();
+            return;
+        }
+        selectedDrawing = drawing;
+        renderFloatBar();
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Full TradingView Properties Modal (Name, Color, Thickness, Style)
+    // ------------------------------------------------------------------
+    const modal = document.createElement('div');
+    modal.style.cssText = (
+        'position:fixed;display:none;z-index:20000;width:276px;' +
+        'background:#1e222d;border:1px solid #363a45;border-radius:8px;' +
+        'box-shadow:0 14px 36px rgba(0,0,0,0.7);padding:13px;color:#d1d4dc;' +
+        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:12px;'
+    );
+    document.body.appendChild(modal);
+
+    let activeDrawing = null;
+
     function closeModal() {
         modal.style.display = 'none';
         window.textBoxFocused = false;
@@ -194,14 +534,8 @@ _TV_DRAWING_ENHANCER_JS = r"""
     }
 
     function applyEdit(patch) {
-        if (!activeDrawing) return;
-        // If user customizes an auto-strategy drawing, promote it to a persistent manual drawing
-        if (activeDrawing._options && activeDrawing._options.strategy) {
-            delete activeDrawing._options.strategy;
-        }
-        activeDrawing.applyOptions(patch);
-        renderLabels();
-        handler.toolBox.saveDrawings();
+        applyToDrawing(activeDrawing, patch, true);
+        if (selectedDrawing === activeDrawing) renderFloatBar();
     }
 
     function openModal(drawing, clientX, clientY) {
@@ -211,25 +545,22 @@ _TV_DRAWING_ENHANCER_JS = r"""
         const curColor = rgbToHex(opts.lineColor || '#2962ff');
         const curWidth = Number(opts.width || 2);
         const curStyle = Number(opts.lineStyle || 0);
-        const isBox = drawing._type === 'Box';
 
         modal.innerHTML = '';
 
-        // Header
         const hdr = document.createElement('div');
-        hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;border-bottom:1px solid #2a3346;padding-bottom:6px;';
+        hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;border-bottom:1px solid #2a2e39;padding-bottom:7px;';
         hdr.innerHTML = `<span style="font-weight:700;color:#f8fafc;">${drawing._type} Settings</span>`;
         const closeBtn = document.createElement('button');
         closeBtn.textContent = '✕';
-        closeBtn.style.cssText = 'background:none;border:none;color:#94a3b8;cursor:pointer;font-size:14px;';
+        closeBtn.style.cssText = 'background:none;border:none;color:#787b86;cursor:pointer;font-size:14px;';
         closeBtn.onclick = closeModal;
         hdr.appendChild(closeBtn);
         modal.appendChild(hdr);
 
-        // Name / Label input
         const nameLbl = document.createElement('div');
-        nameLbl.textContent = 'Name / Label';
-        nameLbl.style.cssText = 'color:#94a3b8;margin-bottom:4px;font-size:11px;';
+        nameLbl.textContent = 'Text Label';
+        nameLbl.style.cssText = 'color:#787b86;margin-bottom:4px;font-size:11px;font-weight:600;';
         modal.appendChild(nameLbl);
 
         const nameInput = document.createElement('input');
@@ -237,11 +568,11 @@ _TV_DRAWING_ENHANCER_JS = r"""
         nameInput.value = curName;
         nameInput.placeholder = 'e.g. Weekly Support, BOS, Entry...';
         nameInput.style.cssText = (
-            'width:100%;box-sizing:border-box;padding:6px 8px;margin-bottom:10px;' +
-            'background:#0d1117;border:1px solid #334155;border-radius:5px;color:#f8fafc;outline:none;'
+            'width:100%;box-sizing:border-box;padding:6px 9px;margin-bottom:11px;' +
+            'background:#131722;border:1px solid #363a45;border-radius:6px;color:#f8fafc;outline:none;'
         );
-        nameInput.addEventListener('focus', () => { window.textBoxFocused = true; });
-        nameInput.addEventListener('blur', () => { window.textBoxFocused = false; });
+        nameInput.addEventListener('focus', () => { window.textBoxFocused = true; nameInput.style.borderColor = '#2962ff'; });
+        nameInput.addEventListener('blur', () => { window.textBoxFocused = false; nameInput.style.borderColor = '#363a45'; });
         nameInput.addEventListener('input', () => { applyEdit({ text: nameInput.value }); });
         nameInput.addEventListener('keydown', (e) => {
             e.stopPropagation();
@@ -249,28 +580,22 @@ _TV_DRAWING_ENHANCER_JS = r"""
         });
         modal.appendChild(nameInput);
 
-        // Color swatches + custom color picker
         const colLbl = document.createElement('div');
-        colLbl.textContent = 'Line Color';
-        colLbl.style.cssText = 'color:#94a3b8;margin-bottom:4px;font-size:11px;';
+        colLbl.textContent = 'Color';
+        colLbl.style.cssText = 'color:#787b86;margin-bottom:5px;font-size:11px;font-weight:600;';
         modal.appendChild(colLbl);
 
         const swatchRow = document.createElement('div');
-        swatchRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;align-items:center;';
+        swatchRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center;';
         COLORS.forEach(c => {
             const sw = document.createElement('div');
             sw.style.cssText = (
                 `width:18px;height:18px;border-radius:4px;cursor:pointer;background:${c};` +
-                `border:${c.toLowerCase() === curColor.toLowerCase() ? '2px solid #fff' : '1px solid #334155'};`
+                `border:${c.toLowerCase() === curColor.toLowerCase() ? '2px solid #fff' : '1px solid #363a45'};`
             );
             sw.onclick = () => {
                 colorPicker.value = c;
                 applyEdit({ lineColor: c });
-                if (isBox) {
-                    const hex = c.replace('#', '');
-                    const r = parseInt(hex.slice(0,2),16), g = parseInt(hex.slice(2,4),16), b = parseInt(hex.slice(4,6),16);
-                    applyEdit({ fillColor: `rgba(${r}, ${g}, ${b}, 0.22)` });
-                }
                 openModal(drawing, clientX, clientY);
             };
             swatchRow.appendChild(sw);
@@ -284,22 +609,21 @@ _TV_DRAWING_ENHANCER_JS = r"""
         swatchRow.appendChild(colorPicker);
         modal.appendChild(swatchRow);
 
-        // Thickness selector (1px - 5px)
         const wLbl = document.createElement('div');
-        wLbl.textContent = 'Thickness';
-        wLbl.style.cssText = 'color:#94a3b8;margin-bottom:4px;font-size:11px;';
+        wLbl.textContent = 'Stroke Width';
+        wLbl.style.cssText = 'color:#787b86;margin-bottom:5px;font-size:11px;font-weight:600;';
         modal.appendChild(wLbl);
 
         const wRow = document.createElement('div');
-        wRow.style.cssText = 'display:flex;gap:5px;margin-bottom:10px;';
+        wRow.style.cssText = 'display:flex;gap:5px;margin-bottom:11px;';
         [1, 2, 3, 4, 5].forEach(w => {
             const btn = document.createElement('button');
             btn.textContent = w + 'px';
             const active = w === curWidth;
             btn.style.cssText = (
-                `flex:1;padding:4px 0;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;` +
-                `background:${active ? '#2962ff' : '#0d1117'};color:${active ? '#fff' : '#cbd5e1'};` +
-                `border:1px solid ${active ? '#2962ff' : '#334155'};`
+                `flex:1;padding:5px 0;border-radius:5px;cursor:pointer;font-size:11px;font-weight:600;` +
+                `background:${active ? '#2962ff' : '#131722'};color:${active ? '#fff' : '#b2b5be'};` +
+                `border:1px solid ${active ? '#2962ff' : '#363a45'};`
             );
             btn.onclick = () => {
                 applyEdit({ width: w });
@@ -309,10 +633,9 @@ _TV_DRAWING_ENHANCER_JS = r"""
         });
         modal.appendChild(wRow);
 
-        // Line Style selector
         const sLbl = document.createElement('div');
         sLbl.textContent = 'Line Style';
-        sLbl.style.cssText = 'color:#94a3b8;margin-bottom:4px;font-size:11px;';
+        sLbl.style.cssText = 'color:#787b86;margin-bottom:5px;font-size:11px;font-weight:600;';
         modal.appendChild(sLbl);
 
         const sRow = document.createElement('div');
@@ -322,9 +645,9 @@ _TV_DRAWING_ENHANCER_JS = r"""
             btn.textContent = st.label;
             const active = st.val === curStyle;
             btn.style.cssText = (
-                `flex:1;padding:4px 2px;border-radius:4px;cursor:pointer;font-size:11px;` +
-                `background:${active ? '#2962ff' : '#0d1117'};color:${active ? '#fff' : '#cbd5e1'};` +
-                `border:1px solid ${active ? '#2962ff' : '#334155'};`
+                `flex:1;padding:5px 2px;border-radius:5px;cursor:pointer;font-size:11px;` +
+                `background:${active ? '#2962ff' : '#131722'};color:${active ? '#fff' : '#b2b5be'};` +
+                `border:1px solid ${active ? '#2962ff' : '#363a45'};`
             );
             btn.onclick = () => {
                 applyEdit({ lineStyle: st.val });
@@ -334,16 +657,16 @@ _TV_DRAWING_ENHANCER_JS = r"""
         });
         modal.appendChild(sRow);
 
-        // Footer actions: Delete + Done
         const ftr = document.createElement('div');
-        ftr.style.cssText = 'display:flex;justify-content:space-between;gap:8px;border-top:1px solid #2a3346;padding-top:8px;';
+        ftr.style.cssText = 'display:flex;justify-content:space-between;gap:8px;border-top:1px solid #2a2e39;padding-top:9px;';
 
         const delBtn = document.createElement('button');
         delBtn.textContent = 'Delete';
-        delBtn.style.cssText = 'padding:5px 12px;border-radius:5px;border:none;background:#dc2626;color:#fff;cursor:pointer;font-weight:600;';
+        delBtn.style.cssText = 'padding:5px 12px;border-radius:5px;border:none;background:#f23645;color:#fff;cursor:pointer;font-weight:600;';
         delBtn.onclick = () => {
             handler.toolBox._drawingTool.delete(drawing);
             closeModal();
+            hideFloatBar();
             renderLabels();
             handler.toolBox.saveDrawings();
         };
@@ -357,10 +680,9 @@ _TV_DRAWING_ENHANCER_JS = r"""
         ftr.appendChild(doneBtn);
         modal.appendChild(ftr);
 
-        // Position safely inside viewport
         modal.style.display = 'block';
-        const mw = modal.offsetWidth || 270;
-        const mh = modal.offsetHeight || 290;
+        const mw = modal.offsetWidth || 276;
+        const mh = modal.offsetHeight || 300;
         const left = Math.min(window.innerWidth - mw - 12, Math.max(12, clientX + 8));
         const top = Math.min(window.innerHeight - mh - 12, Math.max(12, clientY + 8));
         modal.style.left = left + 'px';
@@ -369,12 +691,25 @@ _TV_DRAWING_ENHANCER_JS = r"""
         setTimeout(() => nameInput.focus(), 10);
     }
 
-    // Intercept right-click & double-click on drawings in capture phase
+    // Single-click on a drawing selects it & shows the TradingView floating toolbar
+    handler.div.addEventListener('mousedown', (ev) => {
+        if (floatBar.contains(ev.target) || modal.contains(ev.target)) return;
+        if (ev.button !== 0) return;
+        if (handler.toolBox?._drawingTool?._isDrawing) return;
+        const target = findTargetDrawing(ev.clientX, ev.clientY);
+        if (target && !(target._options && target._options.strategy)) {
+            selectDrawing(target);
+        } else if (!target) {
+            hideFloatBar();
+        }
+    });
+
     handler.div.addEventListener('contextmenu', (ev) => {
         const target = findTargetDrawing(ev.clientX, ev.clientY);
         if (!target) return;
         ev.preventDefault();
         ev.stopPropagation();
+        selectDrawing(target);
         openModal(target, ev.clientX, ev.clientY);
     }, true);
 
@@ -383,6 +718,7 @@ _TV_DRAWING_ENHANCER_JS = r"""
         if (!target) return;
         ev.preventDefault();
         ev.stopPropagation();
+        selectDrawing(target);
         openModal(target, ev.clientX, ev.clientY);
     }, true);
 
@@ -392,7 +728,6 @@ _TV_DRAWING_ENHANCER_JS = r"""
         }
     });
 
-    // Persist after dragging an existing drawing
     handler.wrapper.addEventListener('mouseup', () => {
         setTimeout(() => {
             try {
@@ -404,17 +739,30 @@ _TV_DRAWING_ENHANCER_JS = r"""
         }, 80);
     });
 
-    // Persist after Ctrl+Z / Cmd+Z undo
+    // Keyboard shortcuts: Delete/Backspace deletes selected drawing, M toggles Magnet, Esc closes bar
     document.addEventListener('keydown', (ev) => {
-        if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ' && !window.textBoxFocused) {
+        if (window.textBoxFocused) return;
+        if ((ev.ctrlKey || ev.metaKey) && ev.code === 'KeyZ') {
             setTimeout(() => {
                 try {
                     if (handler.toolBox) {
+                        hideFloatBar();
                         renderLabels();
                         handler.toolBox.saveDrawings();
                     }
                 } catch (e) {}
             }, 80);
+        } else if ((ev.key === 'Delete' || ev.key === 'Backspace') && selectedDrawing) {
+            ev.preventDefault();
+            handler.toolBox._drawingTool.delete(selectedDrawing);
+            hideFloatBar();
+            renderLabels();
+            handler.toolBox.saveDrawings();
+        } else if (ev.key === 'Escape') {
+            closeModal();
+            hideFloatBar();
+        } else if ((ev.key === 'm' || ev.key === 'M') && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+            if (handler.__nseToggleMagnet) handler.__nseToggleMagnet();
         }
     });
 })
@@ -516,7 +864,10 @@ class DrawingStore:
 
             self._data[tag] = manual_only
             toolbox.drawings[tag] = manual_only
-            self.save_to_disk()
+            try:
+                self.save_to_disk()
+            except Exception as exc:
+                logger.error("Failed saving drawings for %s: %s", tag, exc)
             if on_change is not None:
                 on_change(tag, len(manual_only))
 
@@ -544,12 +895,16 @@ class DrawingStore:
         if self.hidden:
             chart.run_script(
                 f"""
-                if ({chart.id}.toolBox) {{
-                    {chart.id}.toolBox.clearDrawings();
-                    if ({chart.id}.__nseRenderLabels) {{
-                        setTimeout({chart.id}.__nseRenderLabels, 40);
-                    }}
-                }}
+                ;(function() {{
+                    try {{
+                        if ({chart.id}.toolBox) {{
+                            {chart.id}.toolBox.clearDrawings();
+                            if ({chart.id}.__nseRenderLabels) {{
+                                setTimeout({chart.id}.__nseRenderLabels, 40);
+                            }}
+                        }}
+                    }} catch (e) {{}}
+                }})();
                 """
             )
             return len(manual)
@@ -558,19 +913,23 @@ class DrawingStore:
         payload = json.dumps(combined)
         chart.run_script(
             f"""
-            if ({chart.id}.toolBox) {{
-                {chart.id}.toolBox.clearDrawings();
-                const _items = {payload};
-                if (_items.length > 0) {{
-                    {chart.id}.toolBox.loadDrawings(_items);
-                    try {{
-                        {chart.id}.toolBox._drawingTool.repositionOnTime();
-                    }} catch (e) {{}}
-                }}
-                if ({chart.id}.__nseRenderLabels) {{
-                    setTimeout({chart.id}.__nseRenderLabels, 60);
-                }}
-            }}
+            ;(function() {{
+                try {{
+                    if ({chart.id}.toolBox) {{
+                        {chart.id}.toolBox.clearDrawings();
+                        const _items = {payload};
+                        if (_items.length > 0) {{
+                            {chart.id}.toolBox.loadDrawings(_items);
+                            try {{
+                                {chart.id}.toolBox._drawingTool.repositionOnTime();
+                            }} catch (e) {{}}
+                        }}
+                        if ({chart.id}.__nseRenderLabels) {{
+                            setTimeout({chart.id}.__nseRenderLabels, 60);
+                        }}
+                    }}
+                }} catch (e) {{}}
+            }})();
             """
         )
         return len(manual)

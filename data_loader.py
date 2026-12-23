@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -43,6 +44,34 @@ MTF_PAIR: Dict[str, str] = {
 
 DEFAULT_FETCH_BARS = 2500
 MIN_DEEP_CACHE_BARS = 1500
+MIN_INCREMENTAL_BARS_BY_TF: Dict[str, int] = {
+    "1W": 100,
+    "1D": 600,
+    "4H": 800,
+    "2H": 800,
+    "1H": 800,
+}
+
+# Suspended / delisted NSE counters excluded from auto-sync loops
+SUSPENDED_SYMBOLS = {"BAMB", "CABL", "TCL", "KQ"}
+
+EAT_TZ = timezone(timedelta(hours=3))
+
+
+def latest_expected_nse_session_date(now_utc: Optional[datetime] = None) -> date:
+    """
+    Return the latest completed NSE trading session date in Nairobi time (EAT, UTC+3).
+    - Mon–Fri at/after 15:30 EAT (market closes 15:00 EAT): today
+    - Mon–Fri before 15:30 EAT: previous weekday
+    - Sat / Sun: most recent Friday
+    """
+    now_eat = (now_utc or datetime.now(timezone.utc)).astimezone(EAT_TZ)
+    d = now_eat.date()
+    if now_eat.weekday() < 5 and (now_eat.hour < 15 or (now_eat.hour == 15 and now_eat.minute < 30)):
+        d = d - timedelta(days=1)
+    while d.weekday() >= 5:
+        d = d - timedelta(days=1)
+    return d
 
 # Primary quick-access NSE tickers (user-requested symbols first, followed by major liquid NSE counters)
 CORE_TICKERS: List[str] = [
@@ -69,7 +98,7 @@ NSE_WATCHLIST: List[str] = [
     "IMH",    # I&M Holdings Plc
     "HFCK",   # HF Group Plc (TradingView: HFCB)
     "BRIT",   # Britam Holdings Ltd
-    # Major liquid banking, telecom, energy, insurance & consumer counters
+    # Banking (all NSE listed banks + Banking ETF)
     "EQTY",   # Equity Group Holdings Ltd
     "KCB",    # KCB Group
     "COOP",   # Co-operative Bank of Kenya
@@ -79,10 +108,28 @@ NSE_WATCHLIST: List[str] = [
     "DTK",    # Diamond Trust Bank Kenya
     "SBIC",   # Stanbic Holdings Ltd
     "BKG",    # BK Group Plc
+    "FMLY",   # Family Bank Limited
+    "WSAB",   # WSA Banking Index ETF
+    # Agriculture (all 7 NSE agricultural counters)
+    "SASN",   # Sasini Plc
+    "KUKZ",   # Kakuzi Plc
+    "KAPC",   # Kapchorua Tea Kenya Plc
+    "WTK",    # Williamson Tea Kenya Plc
+    "EGAD",   # Eaagads Ltd
+    "LIMT",   # Limuru Tea Plc
+    "AMAC",   # Africa Mega Agricorp PLC
+    # Automobiles & Accessories
+    "CGEN",   # Car & General (Kenya) Plc
+    "SMER",   # Sameer Africa Plc
+    "EVRD",   # Eveready East Africa Plc
+    # Major energy, telecom, insurance, manufacturing & new listings
     "EABL",   # East African Breweries Ltd
     "BAT",    # British American Tobacco Kenya
     "KEGN",   # KenGen Plc
     "KPLC",   # Kenya Power & Lighting Company
+    "KPC",    # Kenya Pipeline Company Plc
+    "SKL",    # Shri Krishana Overseas Ltd
+    "QMRT",   # Quick Mart Plc
     "KNRE",   # Kenya Re-Insurance Corporation
     "JUB",    # Jubilee Holdings Ltd
     "CIC",    # CIC Insurance Group Ltd
@@ -94,34 +141,28 @@ NSE_WATCHLIST: List[str] = [
     "NMG",    # Nation Media Group
     "NSE",    # Nairobi Securities Exchange Ltd
     "KQ",     # Kenya Airways
-    # Remaining NSEKE equities (alphabetical)
+    # Remaining NSEKE equities & ETFs/REITs (alphabetical)
+    "ALP",    # ALP Industrial REIT
     "BOC",    # BOC Kenya Ltd
     "CABL",   # East African Cables
-    "CGEN",   # Car & General Kenya Ltd
     "CRWN",   # Crown Paints Kenya Ltd
-    "EGAD",   # Eaagads Ltd
-    "EVRD",   # Eveready East Africa Ltd
     "FTGH",   # Flame Tree Group Holdings
     "GLD",    # Absa NewGold ETF
     "HAFR",   # Home Afrika Ltd
-    "KAPC",   # Kapchorua Tea Company Ltd
-    "KUKZ",   # Kakuzi Ltd
     "KURV",   # Kurwitu Ventures Ltd
-    "LIMT",   # Limuru Tea Company Ltd
     "LKL",    # Longhorn Publishers Ltd
     "NBV",    # Nairobi Business Ventures Ltd
     "OCH",    # Olympia Capital Holdings Ltd
     "PORT",   # East African Portland Cement
-    "SASN",   # Sasini Tea & Coffee Ltd
     "SCAN",   # WPP Scangroup Ltd
     "SGL",    # Standard Group Ltd
-    "SMER",   # Sameer Africa Plc
+    "SMWF",   # Satrix MSCI World ETF
     "TCL",    # TransCentury Plc
     "TPSE",   # TPS Eastern Africa (Serena)
+    "TRFC",   # TRIFIC Green USD I-REIT
     "UCHM",   # Uchumi Supermarket Ltd
     "UMME",   # Umeme Ltd
     "UNGA",   # Unga Group Ltd
-    "WTK",    # Williamson Tea Kenya Ltd
     "XPRS",   # Express Kenya Ltd
 ]
 
@@ -139,6 +180,7 @@ class NSEDataLoader:
         self.exchange = exchange
         self._env_path = Path(env_path) if env_path else APP_DIR / ".env"
         self._tv: Optional[TvDatafeed] = None
+        self._tv_lock = threading.RLock()
         self._init_db()
 
     # ------------------------------------------------------------------
@@ -193,33 +235,35 @@ class NSEDataLoader:
     # tvDatafeed client (lazy init, nologin with optional .env fallback)
     # ------------------------------------------------------------------
     def _get_tv(self) -> TvDatafeed:
-        if self._tv is not None:
+        with self._tv_lock:
+            if self._tv is not None:
+                return self._tv
+
+            if self._env_path.exists():
+                load_dotenv(self._env_path)
+            else:
+                load_dotenv()
+
+            username = (os.getenv("TV_USERNAME") or "").strip()
+            password = (os.getenv("TV_PASSWORD") or "").strip()
+
+            if username and password:
+                logger.info("Initializing TvDatafeed with credentials from .env")
+                try:
+                    self._tv = TvDatafeed(username=username, password=password)
+                    return self._tv
+                except Exception as exc:
+                    logger.warning(
+                        "Authenticated TvDatafeed login failed (%s); falling back to nologin mode.",
+                        exc,
+                    )
+
+            self._tv = TvDatafeed()
             return self._tv
 
-        if self._env_path.exists():
-            load_dotenv(self._env_path)
-        else:
-            load_dotenv()
-
-        username = (os.getenv("TV_USERNAME") or "").strip()
-        password = (os.getenv("TV_PASSWORD") or "").strip()
-
-        if username and password:
-            logger.info("Initializing TvDatafeed with credentials from .env")
-            try:
-                self._tv = TvDatafeed(username=username, password=password)
-                return self._tv
-            except Exception as exc:
-                logger.warning(
-                    "Authenticated TvDatafeed login failed (%s); falling back to nologin mode.",
-                    exc,
-                )
-
-        self._tv = TvDatafeed()
-        return self._tv
-
     def _reset_tv(self) -> None:
-        self._tv = None
+        with self._tv_lock:
+            self._tv = None
 
     # ------------------------------------------------------------------
     # Normalization & formatting
@@ -292,45 +336,46 @@ class NSEDataLoader:
         tv_symbol = SYMBOL_ALIASES.get(symbol, symbol)
 
         last_err: Optional[Exception] = None
-        for attempt in range(retries + 1):
-            try:
-                tv = self._get_tv()
-                pool = ThreadPoolExecutor(max_workers=1)
-                fut = pool.submit(
-                    tv.get_hist,
-                    symbol=tv_symbol,
-                    exchange=self.exchange,
-                    interval=interval,
-                    n_bars=n_bars,
-                )
+        with self._tv_lock:
+            for attempt in range(retries + 1):
                 try:
-                    df = fut.result(timeout=timeout_sec)
-                except FuturesTimeoutError:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    raise TimeoutError(
-                        f"Timed out after {timeout_sec:.0f}s fetching {self.exchange}:{tv_symbol} ({timeframe})"
+                    tv = self._get_tv()
+                    pool = ThreadPoolExecutor(max_workers=1)
+                    fut = pool.submit(
+                        tv.get_hist,
+                        symbol=tv_symbol,
+                        exchange=self.exchange,
+                        interval=interval,
+                        n_bars=n_bars,
                     )
-                else:
-                    pool.shutdown(wait=False)
+                    try:
+                        df = fut.result(timeout=timeout_sec)
+                    except FuturesTimeoutError:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise TimeoutError(
+                            f"Timed out after {timeout_sec:.0f}s fetching {self.exchange}:{tv_symbol} ({timeframe})"
+                        )
+                    else:
+                        pool.shutdown(wait=False)
 
-                if df is not None and not df.empty:
-                    return df
-                # tvDatafeed returns None without raising on dropped sockets; reset client before retry
-                self._reset_tv()
-            except Exception as exc:
-                last_err = exc
-                logger.warning(
-                    "Fetch attempt %d/%d failed for %s:%s (%s): %s",
-                    attempt + 1,
-                    retries + 1,
-                    self.exchange,
-                    tv_symbol,
-                    timeframe,
-                    exc,
-                )
-                self._reset_tv()
-            if attempt < retries:
-                time.sleep(0.6 * (attempt + 1))
+                    if df is not None and not df.empty:
+                        return df
+                    # tvDatafeed returns None without raising on dropped sockets; reset client before retry
+                    self._reset_tv()
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning(
+                        "Fetch attempt %d/%d failed for %s:%s (%s): %s",
+                        attempt + 1,
+                        retries + 1,
+                        self.exchange,
+                        tv_symbol,
+                        timeframe,
+                        exc,
+                    )
+                    self._reset_tv()
+                if attempt < retries:
+                    time.sleep(0.6 * (attempt + 1))
 
         if last_err:
             logger.error("Failed fetching %s:%s (%s): %s", self.exchange, tv_symbol, timeframe, last_err)
@@ -452,6 +497,107 @@ class NSEDataLoader:
             ).fetchall()
         return [r[0] for r in rows]
 
+    def get_last_bar_timestamp(self, symbol: str, timeframe: str) -> Optional[int]:
+        """Return latest cached bar UNIX timestamp (seconds) or None."""
+        sym = self._normalize_symbol(symbol)
+        tf = self._validate_timeframe(timeframe)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(timestamp) FROM ohlcv
+                WHERE symbol = ? AND exchange = ? AND timeframe = ?
+                """,
+                (sym, self.exchange, tf),
+            ).fetchone()
+        return int(row[0]) if (row and row[0] is not None) else None
+
+    def is_stale(
+        self,
+        symbol: str,
+        timeframe: str,
+        respect_cooldown: bool = True,
+        cooldown_hours: float = 10.0,
+    ) -> bool:
+        """
+        Return True if `(symbol, timeframe)` is missing or behind the latest completed
+        NSE trading session. Skips suspended/delisted counters and avoids re-fetching
+        illiquid counters that were already synced after the latest session close.
+        """
+        sym = self._normalize_symbol(symbol)
+        tf = self._validate_timeframe(timeframe)
+        if sym in SUSPENDED_SYMBOLS:
+            return False
+
+        last_ts = self.get_last_bar_timestamp(sym, tf)
+        if last_ts is None:
+            return True
+
+        expected_day = latest_expected_nse_session_date()
+        expected_ref = (
+            expected_day - timedelta(days=expected_day.weekday())
+            if tf == "1W"
+            else expected_day
+        )
+        last_bar_date = datetime.fromtimestamp(last_ts, tz=timezone.utc).astimezone(EAT_TZ).date()
+        if last_bar_date >= expected_ref:
+            return False
+
+        if respect_cooldown:
+            meta = self.get_sync_info(sym, tf)
+            if meta and meta[0]:
+                try:
+                    synced_dt = datetime.fromisoformat(meta[0])
+                    if synced_dt.tzinfo is None:
+                        synced_dt = synced_dt.replace(tzinfo=timezone.utc)
+                    synced_eat = synced_dt.astimezone(EAT_TZ)
+                    session_close_eat = datetime(
+                        expected_day.year, expected_day.month, expected_day.day, 15, 15, tzinfo=EAT_TZ
+                    )
+                    if synced_eat >= session_close_eat:
+                        return False
+                    age_hours = (datetime.now(timezone.utc) - synced_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+                    if age_hours < cooldown_hours:
+                        return False
+                except Exception:
+                    pass
+        return True
+
+    def list_stale_series(
+        self,
+        symbols: Optional[Iterable[str]] = None,
+        timeframes: Iterable[str] = tuple(TIMEFRAMES.keys()),
+        respect_cooldown: bool = True,
+    ) -> List[Tuple[str, str, Optional[str]]]:
+        """Return list of `(symbol, timeframe, last_bar_date_str)` that are missing or stale."""
+        if symbols is None:
+            with self._connect() as conn:
+                db_syms = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT DISTINCT symbol FROM ohlcv WHERE exchange = ? ORDER BY symbol",
+                        (self.exchange,),
+                    ).fetchall()
+                ]
+            sym_list = sorted(set(db_syms) | set(NSE_WATCHLIST))
+        else:
+            sym_list = [self._normalize_symbol(s) for s in symbols]
+
+        tfs = [self._validate_timeframe(t) for t in timeframes]
+        stale: List[Tuple[str, str, Optional[str]]] = []
+        for sym in sym_list:
+            if sym in SUSPENDED_SYMBOLS:
+                continue
+            for tf in tfs:
+                if self.is_stale(sym, tf, respect_cooldown=respect_cooldown):
+                    ts = self.get_last_bar_timestamp(sym, tf)
+                    last_str = (
+                        datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(EAT_TZ).strftime("%Y-%m-%d")
+                        if ts is not None
+                        else None
+                    )
+                    stale.append((sym, tf, last_str))
+        return stale
+
     def refresh(
         self,
         symbol: str,
@@ -462,10 +608,10 @@ class NSEDataLoader:
         """
         Fetch fresh OHLCV bars from TradingView and upsert into SQLite.
 
-        Requests ~2,500 bars by default (up to 5,000). Only switches to fast
-        300-bar incremental updates once the local SQLite cache already holds
-        deep history (`>= MIN_DEEP_CACHE_BARS`), so shallow caches automatically
-        backfill to ~2,000+ bars.
+        Switches to fast 300-bar incremental updates once the local SQLite cache
+        holds deep history for that timeframe (`MIN_INCREMENTAL_BARS_BY_TF`),
+        and touches `sync_meta` when remote returns data so illiquid counters
+        don't re-trigger stale loops.
         """
         sym = self._normalize_symbol(symbol)
         tf = self._validate_timeframe(timeframe)
@@ -473,7 +619,8 @@ class NSEDataLoader:
         fetch_count = n_bars
         if incremental:
             meta = self.get_sync_info(sym, tf)
-            if meta is not None and meta[1] >= MIN_DEEP_CACHE_BARS:
+            min_deep = MIN_INCREMENTAL_BARS_BY_TF.get(tf, MIN_DEEP_CACHE_BARS)
+            if meta is not None and meta[1] >= min_deep:
                 fetch_count = min(n_bars, 300)
 
         remote_df = self._fetch_remote(sym, tf, n_bars=fetch_count)
@@ -482,28 +629,94 @@ class NSEDataLoader:
 
         return self.load_cached(sym, tf)
 
+    def refresh_all_timeframes(
+        self,
+        symbol: str,
+        only_stale: bool = False,
+        timeframes: Iterable[str] = tuple(TIMEFRAMES.keys()),
+        pause_sec: float = 0.2,
+    ) -> Dict[str, int]:
+        """Refresh all 5 timeframes for a single symbol (optionally only stale ones)."""
+        sym = self._normalize_symbol(symbol)
+        counts: Dict[str, int] = {}
+        for tf in [self._validate_timeframe(t) for t in timeframes]:
+            if only_stale and not self.is_stale(sym, tf, respect_cooldown=True):
+                meta = self.get_sync_info(sym, tf)
+                counts[tf] = meta[1] if meta else 0
+                continue
+            df = self.refresh(sym, tf, n_bars=DEFAULT_FETCH_BARS, incremental=True)
+            counts[tf] = len(df)
+            if pause_sec > 0:
+                time.sleep(pause_sec)
+        return counts
+
+    def sync_stale_series(
+        self,
+        symbols: Optional[Iterable[str]] = None,
+        timeframes: Iterable[str] = tuple(TIMEFRAMES.keys()),
+        respect_cooldown: bool = True,
+        pause_sec: float = 0.25,
+        progress_cb: Optional[Callable[[int, int, str, str, int, Optional[str]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Incrementally sync every missing or stale `(symbol, timeframe)` in SQLite."""
+        stale = self.list_stale_series(
+            symbols=symbols,
+            timeframes=timeframes,
+            respect_cooldown=respect_cooldown,
+        )
+        total = len(stale)
+        updated = 0
+        failed: List[str] = []
+
+        for idx, (sym, tf, _prev_dt) in enumerate(stale, start=1):
+            df = self.refresh(sym, tf, n_bars=DEFAULT_FETCH_BARS, incremental=True)
+            n = len(df)
+            last_dt = str(df["time"].iloc[-1])[:10] if n > 0 else None
+            if n > 0:
+                updated += 1
+            else:
+                failed.append(f"{sym}:{tf}")
+            if progress_cb:
+                try:
+                    progress_cb(idx, total, sym, tf, n, last_dt)
+                except Exception:
+                    pass
+            if pause_sec > 0 and idx < total:
+                time.sleep(pause_sec)
+
+        return {
+            "checked_stale": total,
+            "updated": updated,
+            "failed_count": len(failed),
+            "failed": failed,
+        }
+
     def get_ohlcv(
         self,
         symbol: str,
         timeframe: str = "1D",
         n_bars: int = DEFAULT_FETCH_BARS,
         force_refresh: bool = False,
+        auto_refresh_stale: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
         """
         Get OHLCV data for `symbol` and `timeframe`.
 
         Returns `(df, source)` where `source` is `'cache'` or `'live'`.
         Uses SQLite cache by default so repeated launches and ticker switches are instant.
+        Set `auto_refresh_stale=True` to automatically perform a fast incremental refresh
+        when cached bars are behind the latest NSE session.
         """
         sym = self._normalize_symbol(symbol)
         tf = self._validate_timeframe(timeframe)
 
         if not force_refresh:
-            cached = self.load_cached(sym, tf)
-            if not cached.empty:
-                return cached, "cache"
+            if not (auto_refresh_stale and self.is_stale(sym, tf, respect_cooldown=True)):
+                cached = self.load_cached(sym, tf)
+                if not cached.empty:
+                    return cached, "cache"
 
-        df = self.refresh(sym, tf, n_bars=n_bars, incremental=force_refresh)
+        df = self.refresh(sym, tf, n_bars=n_bars, incremental=True)
         source = "live" if not df.empty else "empty"
         return df, source
 
